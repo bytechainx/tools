@@ -56,13 +56,7 @@ pub(crate) struct TempWorkspace {
 impl TempWorkspace {
     /// 创建并初始化包含合法基线契约的独立临时工作区。
     pub(crate) fn new(tag: &str) -> Result<Self, String> {
-        let root = next_temp_dir(tag)?;
-        let ws = Self {
-            cleanup_root: root.clone(),
-            root,
-        };
-        ws.seed_valid()?;
-        Ok(ws)
+        Self::nested(tag).map(|(ws, _)| ws)
     }
 
     /// 创建带外层隔离目录的嵌套临时工作区，用于软链逃逸与仓外路径边界测试。
@@ -85,7 +79,7 @@ impl TempWorkspace {
 
     /// 返回 UTF-8 编码的工作区根目录路径切片。
     pub(crate) fn root_str(&self) -> Result<&str, String> {
-        self.root
+        self.root()
             .to_str()
             .ok_or_else(|| String::from("工作区根目录非 UTF-8"))
     }
