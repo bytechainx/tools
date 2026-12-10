@@ -1,19 +1,41 @@
-// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::TVal`、`crate::error::ToolError` 与 `crate::toml_schema::{HeaderKind, TomlSchema}`。
-// [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`err_key`、`Cursor` 及重导出 `HeaderKind`、`TomlSchema`，提供返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析与内联表不可变性校验方法。
-// [POS]: `guds-validator` 的 TOML 词法游标与容器值解析底层，由 `crate::cargo_toml` 消费并向 `crate::toml_schema` 提供错误构造辅助，强制 64 层累计嵌套上限、内联表禁换行/注释/尾随逗号与封口、多行键拒止及 UTF-8 转义边界 fail-closed 安全。
+// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `std::collections::BTreeMap` 与 `crate::error::ToolError`。
+// [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`TVal`（含迭代 `Drop` 与内联表封口标记）、`Cursor`、`toml_parse_err` 与 `err_key`，提供返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析与内联表不可变性校验方法。
+// [POS]: `guds-validator` 的 TOML 词法游标与值容器底层，被 `crate::cargo_toml`（词法/值解析）与 `crate::toml_schema`（错误构造）单向消费，零反向依赖。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! Cargo.toml 词法游标与字符串转义解码子模块。
 
 use std::collections::BTreeMap;
 
-use crate::cargo_toml::TVal;
 use crate::error::ToolError;
-
-pub(crate) use crate::toml_schema::{HeaderKind, TomlSchema};
 
 /// TOML 数组与内联表允许的最大嵌套深度（超限即 fail-closed 返回解析错误）。
 pub(crate) const MAX_NESTING_DEPTH: usize = 64;
+
+pub(crate) enum TVal {
+    Str(String),
+    Arr(Vec<TVal>),
+    Tbl {
+        map: BTreeMap<String, TVal>,
+        inline_sealed: bool,
+    },
+    Other,
+}
+
+impl Drop for TVal {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let drain = |val: &mut TVal, work: &mut Vec<TVal>| match val {
+            Self::Arr(items) => work.append(items),
+            Self::Tbl { map, .. } => work.extend(std::mem::take(map).into_values()),
+            Self::Str(_) | Self::Other => {}
+        };
+        drain(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain(&mut node, &mut stack);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StrKind {
@@ -551,8 +573,7 @@ fn insert_dotted(
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::insert_dotted;
-    use crate::cargo_toml::TVal;
+    use super::{insert_dotted, TVal};
     use crate::error::ToolError;
 
     #[test]

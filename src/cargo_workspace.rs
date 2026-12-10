@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 crate::cargo_toml::{check_dir_no_symlink, io_err, validate_rel_segments, RelPathKind}、crate::error::ToolError 与 std::fs/std::path，接收工作区根路径与 [workspace].members/exclude 模式列表
-// [OUTPUT]: 导出 pub(crate) fn expand_workspace_members，执行工作区模式合法性校验、末段通配展开、排除规则过滤、符号链接拦截与 256 成员扇出上限防 DoS 保护
-// [POS]: src/cargo_toml.rs 的 [workspace] 成员/排除模式校验与安全展开子模块，经 crate::cargo_toml 重导出供 crate::deps 消费
+// [INPUT]: 依赖 `crate::cargo_toml::{check_dir_no_symlink, io_err, validate_rel_segments, RelPathKind}`、`crate::error::ToolError` 与 `std::fs`/`std::path`，接收工作区根路径与 `[workspace].members`/`exclude` 模式列表。
+// [OUTPUT]: 导出 `pub(crate) fn expand_workspace_members`，执行工作区模式合法性校验、末段通配展开、排除规则过滤、符号链接拦截与 256 成员扇出上限防 DoS 保护。
+// [POS]: `guds-validator` 的 `[workspace]` 成员与排除模式校验及安全展开模块，单向依赖 `crate::cargo_toml` 路径安全原语并直接被 `crate::deps_cargo` 消费。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! `[workspace]` 成员与排除模式校验及安全通配展开子模块（纯 std 零外部依赖）。

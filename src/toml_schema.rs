@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 `crate::error::ToolError` 与 `crate::toml_cursor::{err_key, toml_parse_err}`，接收表头路径与键路径切片。
 // [OUTPUT]: 导出 `HeaderKind` 与 `TomlSchema`（含 `new`、`open_table`、`insert_key`），提供纯迭代 arena 形式的 TOML 1.0 标准表、表数组作用域隔离与点号键唯一性校验。
-// [POS]: `src/toml_cursor.rs` 的 TOML 表结构与键唯一性校验子模块，经 `crate::toml_cursor` 重导出供 `crate::cargo_toml` 消费。
+// [POS]: `guds-validator` 的 TOML 表结构与键唯一性校验模块，单向依赖 `crate::toml_cursor` 错误辅助并直接被 `crate::cargo_toml` 消费。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! TOML 1.0 表头与键路径唯一性校验子模块（纯 std 零外部依赖）。

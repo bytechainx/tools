@@ -1,6 +1,6 @@
-// [INPUT]: 接收 Cargo.toml UTF-8 原文与工作区路径，依赖 crate::cargo_workspace::expand_workspace_members、crate::error::ToolError 与 crate::toml_cursor（含 HeaderKind/TomlSchema）
-// [OUTPUT]: 导出 CargoManifest（含 workspace_exclude）、CargoDep、RelPathKind、TVal（含迭代 Drop 与内联表封口标记）、parse_cargo_manifest、validate_rel_segments、resolve_cargo_rel_no_symlink、io_err、check_dir_no_symlink，并重导出 expand_workspace_members
-// [POS]: guds-validator 的 TOML 依赖解析与路径防越界/防软链子模块，供 crate::deps 与 crate::cargo_workspace 消费
+// [INPUT]: 接收 Cargo.toml UTF-8 原文与工作区路径，依赖 `crate::error::ToolError`、`crate::toml_cursor::{Cursor, TVal, toml_parse_err}` 与 `crate::toml_schema::{HeaderKind, TomlSchema}`。
+// [OUTPUT]: 导出 `CargoManifest`（含 `workspace_exclude`）、`CargoDep`、`RelPathKind`、`parse_cargo_manifest`、`validate_rel_segments`、`resolve_cargo_rel_no_symlink`、`io_err` 与 `check_dir_no_symlink`。
+// [POS]: `guds-validator` 的 TOML 依赖清单解析与相对路径防越界/防软链模块，单向依赖 `crate::toml_cursor` 与 `crate::toml_schema`，供 `crate::cargo_workspace`、`crate::deps_cargo` 与 `crate::deps` 消费。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! `Cargo.toml` 依赖清单解析与相对路径安全校验模块（纯 std 零外部依赖）。
@@ -11,9 +11,8 @@ use std::io::ErrorKind;
 use std::path::{Component, Path};
 
 use crate::error::ToolError;
-use crate::toml_cursor::{toml_parse_err, Cursor, HeaderKind, TomlSchema};
-
-pub(crate) use crate::cargo_workspace::expand_workspace_members;
+use crate::toml_cursor::{toml_parse_err, Cursor, TVal};
+use crate::toml_schema::{HeaderKind, TomlSchema};
 
 pub(crate) struct CargoManifest {
     pub(crate) pkg_name: Option<String>,
@@ -54,31 +53,6 @@ struct RawDep {
 enum DepKind {
     Normal,
     Dev,
-}
-
-pub(crate) enum TVal {
-    Str(String),
-    Arr(Vec<TVal>),
-    Tbl {
-        map: BTreeMap<String, TVal>,
-        inline_sealed: bool,
-    },
-    Other,
-}
-
-impl Drop for TVal {
-    fn drop(&mut self) {
-        let mut stack = Vec::new();
-        let drain = |val: &mut TVal, work: &mut Vec<TVal>| match val {
-            Self::Arr(items) => work.append(items),
-            Self::Tbl { map, .. } => work.extend(std::mem::take(map).into_values()),
-            Self::Str(_) | Self::Other => {}
-        };
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
 }
 
 #[derive(Default)]

@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 crate::cargo_toml::parse_cargo_manifest、crate::deps_cargo::{parse_lock_repos, scan_local_cargo_edges}、crate::error、crate::json 与 crate::read_json_file，解析 edge-roster.json（含 forbidden_layers）并汇总本地 Cargo 扫描边
-// [OUTPUT]: 导出 parse_cargo_deps_strict、parse_cargo_deps、detect_cycles、check_dependencies 及 crate 内部项 EdgeRoster、norm_field（供 crate::deps_cargo 复用），校验节点引用、禁止层/边、白名单越权边与全部简单依赖环
-// [POS]: guds-validator 的依赖图合规与循环依赖阻断核心引擎，委托 crate::deps_cargo 执行 crates.lock.json 仓库解析与本地 Cargo.toml 扫描
+// [INPUT]: 依赖 `crate::cargo_toml::parse_cargo_manifest`、`crate::deps_cargo::{EdgeRoster, norm_field, norm_repo, parse_lock_repos, scan_local_cargo_edges, str_field}`、`crate::error`、`crate::json` 与 `crate::read_json_file`，解析 `edge-roster.json`（含 `forbidden_layers`）并汇总本地 Cargo 扫描边。
+// [OUTPUT]: 导出 `parse_cargo_deps_strict`、`parse_cargo_deps`、`detect_cycles` 与 `check_dependencies`，校验节点引用、禁止层/边、白名单越权边与全部简单依赖环。
+// [POS]: `guds-validator` 的依赖图合规与循环依赖阻断核心引擎，单向委托 `crate::deps_cargo` 执行 `crates.lock.json` 解析与本地 `Cargo.toml` 扫描，供 `crate` 与 `crate::impact_graph` 消费。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! GUDS 跨仓依赖图、FL-01/自定义禁止层、白名单越权边与显式 DFS 判环引擎。
@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::cargo_toml::parse_cargo_manifest;
-use crate::deps_cargo::{parse_lock_repos, scan_local_cargo_edges};
+use crate::deps_cargo::{
+    norm_field, norm_repo, parse_lock_repos, scan_local_cargo_edges, str_field, EdgeRoster,
+};
 use crate::error::{Finding, ToolError};
 use crate::json::JsonValue;
 
@@ -179,17 +181,6 @@ pub fn check_dependencies(
         ("scan_cargo".into(), JsonValue::Bool(scan_cargo)),
     ]);
     Ok((findings, JsonValue::Object(summary)))
-}
-
-#[derive(Default)]
-pub(crate) struct EdgeRoster {
-    is_type_unification: bool,
-    type_crates: BTreeSet<String>,
-    pub(crate) forbidden: BTreeMap<(String, String), String>,
-    pub(crate) explicit_unauth: BTreeSet<(String, String)>,
-    strict_allowed: Option<BTreeSet<(String, String)>>,
-    pub(crate) type_allowed: BTreeSet<(String, String)>,
-    roster_edges: Vec<(String, String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -430,25 +421,6 @@ fn load_roster_edges(items: &[JsonValue], roster_rel: &str, edges_only: bool, r:
     }
 }
 
-fn str_field<'a>(v: &'a JsonValue, k: &str) -> Option<&'a str> {
-    v.get(k)
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-pub(crate) fn norm_field(v: &JsonValue, k: &str) -> Option<String> {
-    str_field(v, k).map(norm_repo).filter(|s| !s.is_empty())
-}
-
-fn norm_repo(raw: &str) -> String {
-    let t = raw.trim();
-    let s = t
-        .strip_prefix("bytechainx/")
-        .or_else(|| t.strip_prefix("xhyperium/"));
-    s.unwrap_or(t).trim().to_string()
-}
-
 fn rel(root: &Path, target: &Path) -> String {
     target
         .strip_prefix(root)
@@ -460,13 +432,19 @@ fn rel(root: &Path, target: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{detect_cycles, evaluate_edge, load_edge_roster, parse_cargo_deps};
-    use crate::cargo_toml::{validate_rel_segments, RelPathKind};
+    use super::{
+        check_dependencies, detect_cycles, evaluate_edge, load_edge_roster, parse_cargo_deps,
+    };
+    use crate::cargo_toml::{parse_cargo_manifest, validate_rel_segments, RelPathKind};
     use crate::deps_cargo::parse_lock_repos;
     use crate::error::ToolError;
     use crate::json::parse_json;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
     fn deps_cycles_and_forbidden_layers_work() -> Result<(), String> {
@@ -515,6 +493,71 @@ mod tests {
             .all(|s| out.iter().any(|f| f.message.contains(s)));
         if fl01 != 1 || unauth != 2 || !ok {
             return Err(format!("禁止层去重或白名单拒止异常：{out:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn toml_dos_escapes_workspace_exclude_and_member_fl01() -> Result<(), String> {
+        let deep = format!("a = {}{}", "[".repeat(100), "]".repeat(100));
+        let bad_tomls = [
+            deep.as_str(),
+            "[package]\nname=\"\\中\"\n",
+            "[package]\nd=\"\"\"\nx\n",
+        ];
+        if bad_tomls
+            .iter()
+            .any(|s| !matches!(parse_cargo_manifest(s), Err(ToolError::Parse { .. })))
+        {
+            return Err(String::from("非法 TOML 必须返回 Err(ToolError::Parse)"));
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("guds-deps-{}-{seq}", std::process::id()));
+        let wf = |rp: &str, body: &str| -> Result<(), String> {
+            let p = dir.join(rp);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&p, body).map_err(|e| e.to_string())
+        };
+        let lock_s =
+            r#"{"repos":[{"name":"ch","path":"infra/ch"},{"name":"dec","path":"type/dec"}]}"#;
+        let ros_s = r#"{"infra_crates":["ch"],"type_crates":["dec"],"forbidden_layers":[{"id":"FL-01","from_layer":"infra","to_layer":"type","reason":"禁连"}]}"#;
+        let wire_s = "[package]\nname=\"dec-wire\"\n";
+        let excl_s = "[package]\nname=\"dec-bad\"\n[dependencies]\nch=\"0.1\"\n";
+        for (rp, body) in [
+            ("crates.lock.json", lock_s),
+            ("edge-roster.json", ros_s),
+            (
+                "type/dec/Cargo.toml",
+                "[workspace]\nmembers=[\"crates/*\"]\nexclude=[\"crates/excl\"]\n",
+            ),
+            ("type/dec/crates/wire/Cargo.toml", wire_s),
+            ("type/dec/crates/excl/Cargo.toml", excl_s),
+            (
+                "infra/ch/Cargo.toml",
+                "[package]\nname=\"ch\"\n[dependencies]\ndec-wire=\"0.1\"\n",
+            ),
+        ] {
+            wf(rp, body)?;
+        }
+        let (lock, ros) = (dir.join("crates.lock.json"), dir.join("edge-roster.json"));
+        let (out, _) =
+            check_dependencies(&dir, &lock, Some(&ros), true).map_err(|e| e.to_string())?;
+        let has_fl01 = out
+            .iter()
+            .any(|f| f.code == "GUDS.DEPENDENCY.FORBIDDEN" && f.path == "ch->dec");
+        let has_cyc = out.iter().any(|f| f.code == "GUDS.DEPENDENCY.CYCLE");
+        if !has_fl01 || has_cyc {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!("member 应触发 FL-01 且 exclude 不得被扫：{out:?}"));
+        }
+        wf("infra/ch/Cargo.toml", "[package]\nname=\"dec_wire\"\n")?;
+        let clash = check_dependencies(&dir, &lock, Some(&ros), true);
+        let _ = fs::remove_dir_all(&dir);
+        if !matches!(clash, Err(ToolError::Parse { ref detail, .. }) if detail.contains("跨仓包名冲突"))
+        {
+            return Err(format!("跨仓同名包必须返回 Parse 冲突错误：{clash:?}"));
         }
         Ok(())
     }

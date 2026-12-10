@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue`、`guds_validator::CHECKER_VERSION` 与 `std` 文件系统/时间库
-// [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析（含 `fallback_reasons`）、发布预检、工具错误及 16 类红队对抗回归场景（含 R4/R1-B 回归）的端到端 CLI 集成测试
+// [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析（含 `fallback_reasons`）、发布预检、工具错误及 16 类安全边界、工作区展开与 TOML 严格解析对抗回归场景的端到端 CLI 集成测试
 // [POS]: `tests/` 下的独立 CLI 黑盒验收测试套件，在隔离临时工作区中端到端验证退出码 0/1/2、安全边界与 JSON 契约
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
