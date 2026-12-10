@@ -76,7 +76,7 @@ fn tdd_parse_json_rejects_duplicate_keys_trailing_and_malformed_inputs() -> Resu
         r#"{"a":1,"a":2}"#,
         r#"{"outer":{"dup":1,"dup":2}}"#,
         r#"{"a":1} trailing"#,
-        r#"[1,2,]"#,
+        "[1,2,]",
         r#"{"a":1,}"#,
         r#"{"n":01}"#,
         r#"{"n":-01}"#,

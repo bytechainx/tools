@@ -1,26 +1,16 @@
 //! GUDS 变更影响分析引擎（与工作区 W3 规则同构，fail-closed 全量回退）。
 //!
-//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::read_json_file` 与 `std::process::Command`，接收显式变更文件列表或 Git diff 引用范围。
-//! [OUTPUT]: 导出 `analyze_impact`，输出受影响的 GUDS 检查项、子仓、Gate 与是否触发全量回退。
+//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_json_file`、`crate::ALL_VALIDATE_CHECKS` 与 `std::process::Command`，接收显式变更文件列表或 Git diff 引用范围。
+//! [OUTPUT]: 导出 `analyze_impact`，输出受影响的 GUDS 检查项（按码点序）、子仓、Gate 与是否触发全量回退。
 //! [POS]: `guds-validator` 的精准路径映射与未知路径 fail-closed 影响分析引擎。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use crate::error::{Finding, ToolError};
 use crate::json::JsonValue;
-
-/// Rust 独立校验器支持的全部 5 项核心检查（与 JS `VALID_CHECKS` 100% 同构）。
-const ALL_CHECKS: &[&str] = &[
-    "registry",
-    "ownership",
-    "dependencies",
-    "contracts",
-    "evidence",
-];
 
 /// GUDS 4 个核心类型基础子仓。
 const CORE_TYPE_SUBREPOS: &[&str] = &["kernel", "decimalx", "temporal", "domainx"];
@@ -77,8 +67,8 @@ pub fn analyze_impact(
             .or_insert(safety);
     }
 
-    let known_lock_paths = load_known_lock_paths(root);
-    let mut state = ImpactState::new(root, &known_lock_paths);
+    let known_lock_repos = load_known_lock_repos(root)?;
+    let mut state = ImpactState::new(&known_lock_repos);
 
     for (file, safety) in &normalized_map {
         if *safety == PathSafety::Unsafe {
@@ -89,7 +79,7 @@ pub fn analyze_impact(
     }
 
     if state.fallback_full {
-        for &check in ALL_CHECKS {
+        for check in crate::ALL_VALIDATE_CHECKS {
             state.checks.insert(check.to_string());
         }
         state.subrepos.clear();
@@ -102,12 +92,18 @@ pub fn analyze_impact(
         state.subrepos.insert("*".to_string());
     }
 
+    let summary = build_impact_summary(used_base, used_head, normalized_map, state);
+    Ok((Vec::new(), summary))
+}
+
+fn build_impact_summary(
+    used_base: Option<String>,
+    used_head: Option<String>,
+    normalized_map: BTreeMap<String, PathSafety>,
+    state: ImpactState<'_>,
+) -> JsonValue {
     let changed_files: Vec<JsonValue> = normalized_map.into_keys().map(JsonValue::Str).collect();
-    let affected_checks: Vec<JsonValue> = ALL_CHECKS
-        .iter()
-        .filter(|&&c| state.checks.contains(c))
-        .map(|&c| JsonValue::Str(c.to_string()))
-        .collect();
+    let affected_checks: Vec<JsonValue> = state.checks.into_iter().map(JsonValue::Str).collect();
 
     let mut summary = BTreeMap::new();
     summary.insert(
@@ -155,8 +151,7 @@ pub fn analyze_impact(
                 .collect(),
         ),
     );
-
-    Ok((Vec::new(), JsonValue::Object(summary)))
+    JsonValue::Object(summary)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,8 +161,7 @@ enum PathSafety {
 }
 
 struct ImpactState<'a> {
-    root: &'a Path,
-    known_lock_paths: &'a BTreeSet<String>,
+    known_lock_repos: &'a BTreeMap<String, String>,
     matched_rules: BTreeSet<String>,
     checks: BTreeSet<String>,
     subrepos: BTreeSet<String>,
@@ -177,10 +171,9 @@ struct ImpactState<'a> {
 }
 
 impl<'a> ImpactState<'a> {
-    fn new(root: &'a Path, known_lock_paths: &'a BTreeSet<String>) -> Self {
+    fn new(known_lock_repos: &'a BTreeMap<String, String>) -> Self {
         Self {
-            root,
-            known_lock_paths,
+            known_lock_repos,
             matched_rules: BTreeSet::new(),
             checks: BTreeSet::new(),
             subrepos: BTreeSet::new(),
@@ -242,27 +235,28 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
             .insert("workspace-tooling-or-lock".to_string());
         state.fallback_full = true;
     } else if let Some(crate_name) = extract_second_segment(file, "type/") {
-        if is_existing_subrepo(state.root, state.known_lock_paths, "type", crate_name) {
+        if let Some(reg_name) = lookup_registered_repo(state.known_lock_repos, "type", crate_name) {
             state.matched_rules.insert("type-subrepo".to_string());
             insert_all(
                 &mut state.checks,
                 &["ownership", "dependencies", "contracts"],
             );
-            state.subrepos.insert(crate_name.to_string());
+            state.subrepos.insert(reg_name.to_string());
             insert_all(&mut state.gates, &["GATE-L1", "GATE-L3"]);
         } else {
             state.record_unknown(file);
         }
     } else if let Some(crate_name) = extract_second_segment(file, "infra/") {
-        if is_existing_subrepo(state.root, state.known_lock_paths, "infra", crate_name) {
+        if let Some(reg_name) = lookup_registered_repo(state.known_lock_repos, "infra", crate_name)
+        {
             state.matched_rules.insert("infra-subrepo".to_string());
             insert_all(&mut state.checks, &["dependencies"]);
-            state.subrepos.insert(crate_name.to_string());
+            state.subrepos.insert(reg_name.to_string());
             insert_all(&mut state.gates, &["GATE-L1", "GATE-L5", "GATE-L7"]);
         } else {
             state.record_unknown(file);
         }
-    } else if let Some(subrepo) = extract_data_domain_subrepo(file) {
+    } else if let Some(subrepo) = extract_data_domain_subrepo(file, state.known_lock_repos) {
         state
             .matched_rules
             .insert("data-domain-subrepo".to_string());
@@ -296,50 +290,64 @@ fn is_full_fallback_governance_path(file: &str) -> bool {
         || file == "scripts/check-gsts-deps.mjs"
 }
 
-/// 读取 `crates.lock.json` 中已登记的相对子仓路径集合（缺文件时返回空集合，回退磁盘目录检查）。
-fn load_known_lock_paths(root: &Path) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
+/// 读取 `crates.lock.json`（兼容 `repos`/`crates`）中已登记的 `path -> name` 映射表。
+///
+/// 锁文件缺失时返回空映射（促使全部子仓路径按 fail-closed 归入 `unknown_files` 并触发 `fallback_full = true`）；
+/// 锁文件为符号链接或非法 JSON 时返回 `ToolError`。
+fn load_known_lock_repos(root: &Path) -> Result<BTreeMap<String, String>, ToolError> {
+    let mut map = BTreeMap::new();
     let lock_path = root.join("crates.lock.json");
-    let Ok(doc) = crate::read_json_file(&lock_path) else {
-        return set;
-    };
+    if !crate::probe_optional_path(&lock_path)? {
+        return Ok(map);
+    }
+    let doc = crate::read_json_file(&lock_path)?;
     let repos = doc.get("repos").or_else(|| doc.get("crates"));
     for item in repos.and_then(JsonValue::as_array).into_iter().flatten() {
-        if let Some(raw) = item.get("path").and_then(JsonValue::as_str) {
-            let norm = raw.trim().replace('\\', "/");
-            let trimmed = norm.trim_start_matches("./").trim_end_matches('/');
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_string());
-            }
+        let Some(raw_path) = item.get("path").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let norm_path = raw_path.trim().replace('\\', "/");
+        let trimmed = norm_path.trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            continue;
+        }
+        let Some(raw_name) = item
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let norm_name = raw_name
+            .strip_prefix("bytechainx/")
+            .or_else(|| raw_name.strip_prefix("xhyperium/"))
+            .unwrap_or(raw_name)
+            .trim();
+        if !norm_name.is_empty() {
+            map.insert(trimmed.to_string(), norm_name.to_string());
         }
     }
-    set
+    Ok(map)
 }
 
-/// 校验 `type/<crate>` 或 `infra/<crate>` 子目录是否存在于受管锁文件或工作区真实普通目录（非软链）。
-fn is_existing_subrepo(
-    root: &Path,
-    known_lock_paths: &BTreeSet<String>,
+/// 校验 `<layer>/<crate>` 是否已在 `crates.lock.json` 中登记并返回其规范仓名。
+fn lookup_registered_repo<'a>(
+    known_lock_repos: &'a BTreeMap<String, String>,
     layer: &str,
     crate_name: &str,
-) -> bool {
+) -> Option<&'a str> {
     if !is_safe_repo_name(crate_name) {
-        return false;
+        return None;
     }
-    let rel = format!("{layer}/{crate_name}");
-    if known_lock_paths.contains(&rel) {
-        return true;
-    }
-    let layer_dir = root.join(layer);
-    let Ok(layer_meta) = fs::symlink_metadata(&layer_dir) else {
-        return false;
-    };
-    if layer_meta.file_type().is_symlink() || !layer_meta.file_type().is_dir() {
-        return false;
-    }
-    let target = layer_dir.join(crate_name);
-    fs::symlink_metadata(&target)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+    known_lock_repos
+        .get(&format!("{layer}/{crate_name}"))
+        .map(String::as_str)
 }
 
 /// 从带目录前缀的路径（如 `type/<crate>/...`）提取安全二级仓名。
@@ -353,25 +361,40 @@ fn extract_second_segment<'a>(file: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// 提取 `market_data*` / `macro_data*` 数据领域路径对应的受管子仓名。
+/// 提取 `market_data*` / `macro_data*` 数据领域路径对应的受管登记子仓名。
 ///
-/// 对顶层 2 段文件（如 `market_data/README.md`）归属顶层领域名，对 3+ 段路径提取子仓名。
-fn extract_data_domain_subrepo(file: &str) -> Option<&str> {
+/// 全部数据域子仓须在 `crates.lock.json` 中登记；`macro_data/<file>`（如 `macro_data/README.md`）与未登记子仓均返回 `None` 触发 fail-closed。
+fn extract_data_domain_subrepo<'a>(
+    file: &str,
+    known_lock_repos: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
     let mut parts = file.split('/');
     let top = parts.next()?;
     let second = parts.next()?;
     let has_third = parts.next().is_some();
     match top {
-        "market_data.rs" | "macro_data.rs" if !second.is_empty() => Some(top),
-        "market_data" | "macro_data" => {
-            if !has_third {
-                Some(top)
-            } else if is_safe_repo_name(second) {
-                Some(second)
+        "market_data.rs" | "macro_data.rs" if !second.is_empty() => {
+            known_lock_repos.get(top).map(String::as_str)
+        }
+        "market_data" => {
+            if has_third {
+                if is_safe_repo_name(second) {
+                    known_lock_repos
+                        .get(&format!("market_data/{second}"))
+                        .map(String::as_str)
+                } else {
+                    None
+                }
             } else {
-                None
+                known_lock_repos
+                    .get("market_data")
+                    .or_else(|| known_lock_repos.get("market_data.rs"))
+                    .map(String::as_str)
             }
         }
+        "macro_data" if has_third && is_safe_repo_name(second) => known_lock_repos
+            .get(&format!("macro_data/{second}"))
+            .map(String::as_str),
         _ => None,
     }
 }
@@ -401,7 +424,7 @@ fn validate_git_ref(label: &str, value: &str) -> Result<(), ToolError> {
         || value.ends_with('/')
         || value.starts_with('.')
         || value.ends_with('.')
-        || value.ends_with(".lock")
+        || value.strip_suffix(".lock").is_some()
         || value.contains("..")
         || value.contains("//")
         || value.contains("@{")
@@ -580,16 +603,70 @@ mod tests {
     }
 
     #[test]
-    fn data_domain_top_level_file_maps_to_domain_name() {
+    fn data_domain_subrepo_requires_lock_registration_and_rejects_macro_readme() {
+        let mut lock = BTreeMap::new();
+        lock.insert(String::from("market_data.rs"), String::from("market_data"));
+        lock.insert(
+            String::from("market_data/binance.rs"),
+            String::from("binance"),
+        );
+        lock.insert(String::from("macro_data.rs"), String::from("macro_data.rs"));
+        lock.insert(String::from("macro_data/fred.rs"), String::from("fred.rs"));
+
         assert_eq!(
-            extract_data_domain_subrepo("market_data/README.md"),
+            extract_data_domain_subrepo("market_data.rs/src/lib.rs", &lock),
             Some("market_data"),
-            "数据域顶层文件应映射为领域名而非文件名"
+            "已登记 market_data.rs 应映射为注册仓名 market_data"
         );
         assert_eq!(
-            extract_data_domain_subrepo("market_data/binance/src/lib.rs"),
+            extract_data_domain_subrepo("market_data/binance.rs/src/lib.rs", &lock),
             Some("binance"),
-            "数据域子仓文件应映射为具体子仓名"
+            "已登记 market_data/binance.rs 应映射为注册仓名 binance"
         );
+        assert_eq!(
+            extract_data_domain_subrepo("market_data/nonexistent_sub/src/lib.rs", &lock),
+            None,
+            "未登记数据域子仓须返回 None 触发 fail-closed"
+        );
+        assert_eq!(
+            extract_data_domain_subrepo("macro_data/fred.rs/src/lib.rs", &lock),
+            Some("fred.rs"),
+            "已登记 macro_data/fred.rs 应映射为注册仓名 fred.rs"
+        );
+        assert_eq!(
+            extract_data_domain_subrepo("macro_data/README.md", &lock),
+            None,
+            "macro_data/README.md 须归入 unknown_files 触发 fail-closed"
+        );
+        assert_eq!(
+            extract_data_domain_subrepo("market_data/binance.rs/src/lib.rs", &BTreeMap::new()),
+            None,
+            "缺失锁文件时数据域子仓须 fail-closed"
+        );
+    }
+
+    #[test]
+    fn affected_checks_are_sorted_in_codepoint_order() {
+        let files = vec![String::from("crates.lock.json")];
+        let result = analyze_impact(Path::new("."), None, None, Some(&files));
+        assert!(result.is_ok(), "控制面影响分析不应抛错");
+        if let Ok((_, summary)) = result {
+            let checks: Vec<&str> = summary
+                .get("affected_checks")
+                .and_then(JsonValue::as_array)
+                .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                checks,
+                vec![
+                    "contracts",
+                    "dependencies",
+                    "evidence",
+                    "ownership",
+                    "registry"
+                ],
+                "affected_checks 必须严格按码点序输出"
+            );
+        }
     }
 }

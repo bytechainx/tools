@@ -1,11 +1,21 @@
-//! [INPUT]: 依赖 `guds_validator` 暴露的 `ValidateOptions`、`ImpactOptions`、`ReleaseCheckOptions`、`run_validate`、`run_impact`、`run_release_check`、`ValidationReport`、`JsonValue`、`to_json_pretty`、`to_json_string`、`SCHEMA_VERSION`、`CHECKER_VERSION` 与 `std` 进程及标准流
-//! [OUTPUT]: 提供 `guds-validator` 独立离线 CLI 二进制入口，支持 `validate`、`impact`、`release-check` 子命令与 0/1/2 退出码契约
+//! [INPUT]: 依赖 `guds_validator` 暴露的 `ALL_VALIDATE_CHECKS`、`ValidateOptions`、`ImpactOptions`、`ReleaseCheckOptions`、`run_validate`、`run_impact`、`run_release_check`、`ValidationReport`、`JsonValue`、`to_json_pretty`、`to_json_string`、`SCHEMA_VERSION`、`CHECKER_VERSION` 与 `std` 进程及标准流
+//! [OUTPUT]: 提供 `guds-validator` 独立离线 CLI 二进制入口，支持 `validate`、`impact`、`release-check` 子命令、同构 JSON 信封（缺子命令 `command: null`）与 0/1/2 退出码契约
 //! [POS]: `guds-validator` 仓的唯一二进制组合根，负责命令行参数解析、防重复与防注入校验、JSON 与人类可读输出渲染及退出码映射
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::dbg_macro
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,17 +24,8 @@ use guds_validator::error::ValidationReport;
 use guds_validator::json::{to_json_pretty, to_json_string, JsonValue};
 use guds_validator::{
     run_impact, run_release_check, run_validate, ImpactOptions, ReleaseCheckOptions,
-    ValidateOptions, CHECKER_VERSION, SCHEMA_VERSION,
+    ValidateOptions, ALL_VALIDATE_CHECKS, CHECKER_VERSION, SCHEMA_VERSION,
 };
-
-/// 允许通过 `--checks` 指定的合法校验项白名单。
-const ALLOWED_CHECKS: [&str; 5] = [
-    "registry",
-    "ownership",
-    "dependencies",
-    "contracts",
-    "evidence",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -76,10 +77,10 @@ impl<'a> ArgParser<'a> {
         if !arg.starts_with('-') {
             return Err(invalid(format!("不支持多余的位置参数: {arg}")));
         }
-        Ok(Some(match arg.split_once('=') {
-            Some((name, val)) => (name, Some(val)),
-            None => (arg.as_str(), None),
-        }))
+        Ok(Some(
+            arg.split_once('=')
+                .map_or((arg.as_str(), None), |(name, val)| (name, Some(val))),
+        ))
     }
 
     fn mark_seen(&mut self, flag: &str) -> Result<(), String> {
@@ -104,15 +105,14 @@ impl<'a> ArgParser<'a> {
         kind: ValueKind,
     ) -> Result<String, String> {
         self.mark_seen(flag)?;
-        let raw = match inline_val {
-            Some(val) => val,
-            None => {
-                let Some(next) = self.args.get(self.idx) else {
-                    return Err(invalid(format!("选项 {flag} 缺少参数值")));
-                };
-                self.idx += 1;
-                next.as_str()
-            }
+        let raw = if let Some(val) = inline_val {
+            val
+        } else {
+            let Some(next) = self.args.get(self.idx) else {
+                return Err(invalid(format!("选项 {flag} 缺少参数值")));
+            };
+            self.idx += 1;
+            next.as_str()
         };
         validate_value(flag, raw, kind)?;
         Ok(raw.to_string())
@@ -124,8 +124,8 @@ impl<'a> ArgParser<'a> {
     }
 }
 
-fn invalid(msg: impl Into<String>) -> String {
-    format!("命令行参数非法：{}", msg.into())
+fn invalid(msg: impl fmt::Display) -> String {
+    format!("命令行参数非法：{msg}")
 }
 
 fn main() -> ExitCode {
@@ -147,11 +147,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn detect_command(args: &[String]) -> &str {
+fn detect_command(args: &[String]) -> Option<&str> {
     args.first()
         .map(String::as_str)
         .filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
-        .unwrap_or("cli")
 }
 
 fn execute(args: &[String]) -> Result<i32, String> {
@@ -174,7 +173,13 @@ fn execute(args: &[String]) -> Result<i32, String> {
         }
         CliAction::ReleaseCheck(opts, fmt) => {
             let report = run_release_check(&opts).map_err(|err| err.to_string())?;
-            Ok(finish_report(&report, fmt))
+            render_report(&report, fmt);
+            let exit = if opts.advisory && report.status != "ERROR" {
+                0
+            } else {
+                report.exit_code()
+            };
+            Ok(exit)
         }
     }
 }
@@ -373,10 +378,10 @@ fn parse_checks_csv(raw: &str) -> Result<Vec<String>, String> {
         if name.is_empty() {
             return Err(invalid(format!("选项 --checks 包含空检查项: {raw}")));
         }
-        if !ALLOWED_CHECKS.contains(&name) {
+        if !ALL_VALIDATE_CHECKS.contains(&name) {
             return Err(invalid(format!(
                 "未知校验项: {name}（可选: {}）",
-                ALLOWED_CHECKS.join(",")
+                ALL_VALIDATE_CHECKS.join(",")
             )));
         }
         if seen.insert(name.to_string()) {
@@ -426,7 +431,7 @@ fn render_report(report: &ValidationReport, format: OutputFormat) {
     }
 }
 
-fn build_tool_error_json(command: &str, err_msg: &str) -> JsonValue {
+fn build_tool_error_json(command: Option<&str>, err_msg: &str) -> JsonValue {
     let mut map = BTreeMap::new();
     map.insert(
         String::from("schema_version"),
@@ -436,7 +441,10 @@ fn build_tool_error_json(command: &str, err_msg: &str) -> JsonValue {
         String::from("checker_version"),
         JsonValue::str(CHECKER_VERSION),
     );
-    map.insert(String::from("command"), JsonValue::str(command));
+    map.insert(
+        String::from("command"),
+        command.map_or(JsonValue::Null, JsonValue::str),
+    );
     map.insert(String::from("status"), JsonValue::str("ERROR"));
     map.insert(String::from("error"), JsonValue::str(err_msg));
     map.insert(String::from("findings"), JsonValue::Array(Vec::new()));
@@ -444,7 +452,7 @@ fn build_tool_error_json(command: &str, err_msg: &str) -> JsonValue {
     JsonValue::obj(map)
 }
 
-fn render_tool_error(command: &str, err_msg: &str, format: OutputFormat) {
+fn render_tool_error(command: Option<&str>, err_msg: &str, format: OutputFormat) {
     match format {
         OutputFormat::Json => {
             write_stdout(&to_json_pretty(&build_tool_error_json(command, err_msg)));
@@ -481,7 +489,10 @@ fn usage_text() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        build_tool_error_json, detect_command, parse_cli, CliAction, JsonValue, OutputFormat,
+        CHECKER_VERSION,
+    };
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()
@@ -548,7 +559,7 @@ mod tests {
 
     #[test]
     fn build_tool_error_json_matches_js_envelope_contract() -> Result<(), String> {
-        let doc = build_tool_error_json("validate", "命令行参数非法：测试错误");
+        let doc = build_tool_error_json(Some("validate"), "命令行参数非法：测试错误");
         if doc.get("schema_version").and_then(JsonValue::as_i64) != Some(1) {
             return Err(String::from("schema_version 必须为 1"));
         }
@@ -571,8 +582,18 @@ mod tests {
         if !findings.is_empty() {
             return Err(String::from("ToolError findings 必须为空数组"));
         }
-        if detect_command(&s(&["--json"])) != "cli" {
-            return Err(String::from("缺少子命令时 command 应回退为 cli"));
+        let null_doc = build_tool_error_json(None, "缺少子命令");
+        if null_doc.get("command") != Some(&JsonValue::Null) {
+            return Err(format!(
+                "缺少子命令时 ToolError command 必须为 null，实际={:?}",
+                null_doc.get("command")
+            ));
+        }
+        if detect_command(&s(&["--json"])).is_some() || detect_command(&[]).is_some() {
+            return Err(String::from("缺少子命令时 detect_command 应返回 None"));
+        }
+        if detect_command(&s(&["validate", "--json"])) != Some("validate") {
+            return Err(String::from("存在子命令时 detect_command 应返回子命令名"));
         }
         Ok(())
     }

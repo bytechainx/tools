@@ -20,12 +20,13 @@ include = [
     "LICENSE-MIT",
     "Cargo.toml",
     "Cargo.lock",
+    "clippy.toml",
 ]
 
 [dependencies]
 
-# 组织 P0 Rust/Clippy 基线（对齐 governance/rust-baseline/lints.toml）。
-# 为兼容 rust-version = "1.71"（[lints] 节自 Rust 1.74 起稳定），核心 P0 deny 属性同步声明于 src/lib.rs。
+# 组织 P0 Rust/Clippy 基线（对齐 governance/rust-baseline/lints.toml 与 clippy.toml）。
+# 为兼容 rust-version = "1.71"（[lints] 节自 Rust 1.74 起稳定），核心 P0 deny 属性同步声明于 src/lib.rs 与 src/main.rs。
 [lints.rust]
 unsafe_code = "forbid"
 private_interfaces = "deny"
@@ -40,6 +41,7 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 [lints.clippy]
 # 规则组优先声明且 priority = -1，确保下方单项覆盖生效
 all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
 
 # P0 / DR-03 强制 deny（不可削弱）
 unwrap_used = "deny"
@@ -50,19 +52,27 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
-# 错误处理与文档约束
+# 错误处理与测试断言约束
 panic_in_result_fn = "warn"
-missing_panics_doc = "warn"
-missing_errors_doc = "warn"
+missing_assert_message = "warn"
+
+# 局部豁免必须说明原因（MSRV >= 1.81 生效；低于 1.81 时 clippy 自动静默）
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 
 # Unsafe 纪律
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
 # API 形状与所有权
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
 clone_on_ref_ptr = "warn"
 redundant_clone = "warn"
 rc_buffer = "warn"
+
+# 公共 API 演进
+exhaustive_enums = "warn"
 
 # 惯用法与调试残留
 string_add = "warn"
@@ -74,6 +84,18 @@ print_stderr = "warn"
 as_conversions = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
+
+# Pedantic 噪声豁免（对齐组织实践与中文文档/离线 CLI 场景，避免伪告警）
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+doc_markdown = "allow"
+similar_names = "allow"
+case_sensitive_file_extension_comparisons = "allow"
 
 [package.metadata.bytechainx]
 module_id = "guds-validator"

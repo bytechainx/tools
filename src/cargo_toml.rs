@@ -1,14 +1,21 @@
-//! Cargo.toml 依赖清单轻量扫描器（纯 std 零外部依赖）。
+//! `Cargo.toml` 依赖清单解析与工作区成员安全展开模块（纯 std 零外部依赖）。
 //!
-//! [INPUT]: 接收 Cargo.toml UTF-8 原文字符串。
-//! [OUTPUT]: 导出 `CargoManifest`、`CargoDep` 与 `parse_cargo_manifest`，提取 `[package].name` 与各类依赖声明。
-//! [POS]: `guds-validator` 的 TOML 依赖解析子模块，仅由 `crate::deps` 消费。
+//! [INPUT]: 接收 `Cargo.toml` UTF-8 原文与工作区路径，依赖 `crate::error::ToolError`。
+//! [OUTPUT]: 导出 `CargoManifest`、`CargoDep`、`RelPathKind`、`parse_cargo_manifest`、`validate_rel_segments`、`resolve_cargo_rel_no_symlink` 与 `expand_workspace_members`。
+//! [POS]: `guds-validator` 的 TOML 依赖解析与工作区成员防越界/防软链展开子模块，仅由 `crate::deps` 消费。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path};
+
+use crate::error::ToolError;
+use crate::toml_cursor::Cursor;
 
 pub(crate) struct CargoManifest {
     pub(crate) pkg_name: Option<String>,
+    pub(crate) workspace_members: Vec<String>,
     pub(crate) deps: Vec<CargoDep>,
 }
 
@@ -21,41 +28,180 @@ pub(crate) struct CargoDep {
 impl CargoDep {
     pub(crate) fn is_dot_path(&self) -> bool {
         self.path.as_deref().is_some_and(|raw| {
-            let n = raw.trim().replace('\\', "/");
-            let s = n.trim_end_matches('/');
-            s == "." || s == "./."
+            let norm = raw.trim().replace('\\', "/");
+            let stripped = norm.trim_end_matches('/');
+            stripped == "." || stripped == "./."
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelPathKind {
+    LockRepo,
+    WorkspaceMember,
 }
 
 #[derive(Default)]
 struct RawDep {
     pkg_override: Option<String>,
-    pub(crate) path: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DepKind {
+    Normal,
+    Dev,
 }
 
 #[derive(Clone, Copy)]
 enum Sec {
+    Root,
     Other,
     Pkg,
-    Deps { dev: bool },
-    Sub { dev: bool },
+    Workspace,
+    TargetRoot,
+    Target,
+    Deps(DepKind),
+    Sub(DepKind),
 }
 
-enum TVal {
+pub(crate) enum TVal {
     Str(String),
-    Tbl(BTreeMap<String, String>),
+    Arr(Vec<TVal>),
+    Tbl(BTreeMap<String, TVal>),
     Other,
 }
 
-pub(crate) fn parse_cargo_manifest(src: &str) -> CargoManifest {
+#[derive(Default)]
+struct ParseState {
+    pkg_name: Option<String>,
+    workspace_members: Vec<String>,
+    recs: BTreeMap<(DepKind, usize, String, String), RawDep>,
+}
+
+impl ParseState {
+    fn set_pkg_name(&mut self, val: &TVal) {
+        if let TVal::Str(raw) = val {
+            if !raw.trim().is_empty() {
+                self.pkg_name = Some(raw.trim().to_string());
+            }
+        }
+    }
+
+    fn add_members(&mut self, val: TVal) {
+        if let TVal::Arr(items) = val {
+            for item in items {
+                if let TVal::Str(member) = item {
+                    self.workspace_members.push(member);
+                }
+            }
+        }
+    }
+
+    fn apply_dep_entry(
+        &mut self,
+        kind: DepKind,
+        seq: usize,
+        scope: &str,
+        keys: &[String],
+        val: TVal,
+    ) {
+        visit_tbl_or_key(keys, val, |alias, rest, v| {
+            let t = alias.trim();
+            if !t.is_empty() {
+                let k = (kind, seq, scope.to_string(), t.to_string());
+                apply_dep_val(self.recs.entry(k).or_default(), rest, v);
+            }
+        });
+    }
+
+    fn apply_workspace_kv(&mut self, seq: usize, keys: &[String], val: TVal) {
+        visit_tbl_or_key(keys, val, |k, rest, v| match k {
+            "members" if rest.is_empty() => self.add_members(v),
+            "dependencies" => self.apply_dep_entry(DepKind::Normal, seq, "ws", rest, v),
+            _ => {}
+        });
+    }
+
+    fn apply_target_kv(&mut self, seq: usize, cfg: &str, keys: &[String], val: TVal) {
+        visit_tbl_or_key(keys, val, |k, rest, v| {
+            if let Some((kind, tag)) = dep_bucket_tag(k) {
+                self.apply_dep_entry(kind, seq, &format!("t:{cfg}:{tag}"), rest, v);
+            }
+        });
+    }
+
+    fn apply_target_root_kv(&mut self, seq: usize, keys: &[String], val: TVal) {
+        visit_tbl_or_key(keys, val, |cfg, rest, v| {
+            self.apply_target_kv(seq, cfg, rest, v);
+        });
+    }
+
+    fn apply_root_kv(&mut self, seq: usize, keys: &[String], val: TVal) {
+        visit_tbl_or_key(keys, val, |head, rest, v| match head {
+            "package" => visit_tbl_or_key(rest, v, |k, r, pv| {
+                if k == "name" && r.is_empty() {
+                    self.set_pkg_name(&pv);
+                }
+            }),
+            "workspace" => self.apply_workspace_kv(seq, rest, v),
+            "target" => self.apply_target_root_kv(seq, rest, v),
+            other => {
+                if let Some((kind, tag)) = dep_bucket_tag(other) {
+                    self.apply_dep_entry(kind, seq, tag, rest, v);
+                }
+            }
+        });
+    }
+
+    fn into_manifest(self) -> CargoManifest {
+        let deps = self
+            .recs
+            .into_iter()
+            .filter_map(|((kind, _, _, alias), rec)| {
+                let real = rec
+                    .pkg_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(alias.as_str())
+                    .to_string();
+                (!real.is_empty()).then_some(CargoDep {
+                    pkg: real,
+                    path: rec.path,
+                    is_dev: kind == DepKind::Dev,
+                })
+            })
+            .collect();
+        CargoManifest {
+            pkg_name: self.pkg_name,
+            workspace_members: self.workspace_members,
+            deps,
+        }
+    }
+}
+
+fn visit_tbl_or_key(keys: &[String], val: TVal, mut f: impl FnMut(&str, &[String], TVal)) {
+    match (keys.split_first(), val) {
+        (Some((head, rest)), v) => f(head, rest, v),
+        (None, TVal::Tbl(tbl)) => {
+            for (k, v) in tbl {
+                f(&k, &[], v);
+            }
+        }
+        (None, _) => {}
+    }
+}
+
+pub(crate) fn parse_cargo_manifest(raw_src: &str) -> CargoManifest {
+    let src = raw_src.strip_prefix('\u{FEFF}').unwrap_or(raw_src);
     let mut c = Cursor {
         src,
         b: src.as_bytes(),
         p: 0,
     };
-    let (mut sec, mut sub_dep, mut pkg_name, mut seq) = (Sec::Other, None, None, 0usize);
-    let mut recs: BTreeMap<(bool, usize, String), RawDep> = BTreeMap::new();
+    let (mut sec, mut sub_dep, mut seq) = (Sec::Root, None, 0usize);
+    let mut state = ParseState::default();
     while c.p < c.b.len() {
         c.skip_ws();
         if c.p >= c.b.len() {
@@ -64,8 +210,14 @@ pub(crate) fn parse_cargo_manifest(src: &str) -> CargoManifest {
         if c.peek() == Some(b'[') {
             seq += 1;
             (sec, sub_dep) = parse_header(&mut c);
-            if let (Sec::Sub { dev }, Some(ref k)) = (sec, &sub_dep) {
-                recs.entry((dev, seq, k.clone())).or_default();
+            if let (Sec::Sub(kind), Some(alias)) = (
+                sec,
+                sub_dep.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                state
+                    .recs
+                    .entry((kind, seq, String::new(), alias.to_string()))
+                    .or_default();
             }
             continue;
         }
@@ -78,62 +230,55 @@ pub(crate) fn parse_cargo_manifest(src: &str) -> CargoManifest {
         c.skip_hws();
         let val = c.read_val();
         match sec {
-            Sec::Pkg if keys.len() == 1 && keys[0] == "name" => {
-                if let TVal::Str(s) = val {
-                    if !s.trim().is_empty() {
-                        pkg_name = Some(s.trim().to_string());
-                    }
+            Sec::Root => state.apply_root_kv(seq, &keys, val),
+            Sec::Pkg if keys.len() == 1 && keys[0] == "name" => state.set_pkg_name(&val),
+            Sec::Workspace => state.apply_workspace_kv(seq, &keys, val),
+            Sec::TargetRoot => state.apply_target_root_kv(seq, &keys, val),
+            Sec::Target => state.apply_target_kv(seq, "", &keys, val),
+            Sec::Deps(kind) => state.apply_dep_entry(kind, seq, "", &keys, val),
+            Sec::Sub(kind) => {
+                if let Some(alias) = sub_dep.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let k = (kind, seq, String::new(), alias.to_string());
+                    apply_dep_val(state.recs.entry(k).or_default(), &keys, val);
                 }
             }
-            Sec::Deps { dev } if !keys[0].trim().is_empty() => {
-                let rec = recs
-                    .entry((dev, seq, keys[0].trim().to_string()))
-                    .or_default();
-                apply_kv(rec, &keys[1..], val);
-            }
-            Sec::Sub { dev } => {
-                if let Some(ref alias) = sub_dep {
-                    let rec = recs.entry((dev, seq, alias.clone())).or_default();
-                    apply_kv(rec, &keys, val);
-                }
-            }
-            _ => {}
+            Sec::Pkg | Sec::Other => {}
         }
     }
-    let deps = recs
-        .into_iter()
-        .filter_map(|((is_dev, _, alias), rec)| {
-            let real = rec
-                .pkg_override
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(alias.as_str())
-                .to_string();
-            (!real.is_empty()).then_some(CargoDep {
-                pkg: real,
-                path: rec.path,
-                is_dev,
-            })
-        })
-        .collect();
-    CargoManifest { pkg_name, deps }
+    state.into_manifest()
 }
 
-fn apply_kv(rec: &mut RawDep, sub: &[String], val: TVal) {
+fn apply_dep_val(rec: &mut RawDep, sub: &[String], val: TVal) {
     match (sub, val) {
-        ([], TVal::Tbl(m)) => {
-            if let Some(p) = m.get("package") {
-                rec.pkg_override = Some(p.clone());
+        ([], TVal::Tbl(tbl)) => {
+            if let Some(TVal::Str(pkg)) = tbl.get("package") {
+                rec.pkg_override = Some(pkg.clone());
             }
-            if let Some(p) = m.get("path") {
-                rec.path = Some(p.clone());
+            if let Some(TVal::Str(path)) = tbl.get("path") {
+                rec.path = Some(path.clone());
             }
         }
         ([k], TVal::Str(s)) if k == "package" => rec.pkg_override = Some(s),
         ([k], TVal::Str(s)) if k == "path" => rec.path = Some(s),
         _ => {}
     }
+}
+
+pub(crate) fn insert_dotted(mut map: &mut BTreeMap<String, TVal>, keys: &[String], val: TVal) {
+    let Some((last, prefix)) = keys.split_last() else {
+        return;
+    };
+    for seg in prefix {
+        let entry = map
+            .entry(seg.clone())
+            .or_insert_with(|| TVal::Tbl(BTreeMap::new()));
+        if !matches!(entry, TVal::Tbl(_)) {
+            *entry = TVal::Tbl(BTreeMap::new());
+        }
+        let TVal::Tbl(next) = entry else { return };
+        map = next;
+    }
+    map.insert(last.clone(), val);
 }
 
 fn parse_header(c: &mut Cursor<'_>) -> (Sec, Option<String>) {
@@ -149,304 +294,284 @@ fn parse_header(c: &mut Cursor<'_>) -> (Sec, Option<String>) {
     if arr || keys.is_empty() {
         return (Sec::Other, None);
     }
-    if keys.len() == 1 && keys[0] == "package" {
-        return (Sec::Pkg, None);
-    }
-    if keys[0] == "workspace" && keys.get(1).map(String::as_str) == Some("dependencies") {
-        return match keys.get(2) {
-            None => (Sec::Deps { dev: false }, None),
-            Some(d) => (Sec::Sub { dev: false }, Some(d.clone())),
+    if keys.len() == 1 {
+        return match keys[0].as_str() {
+            "package" => (Sec::Pkg, None),
+            "workspace" => (Sec::Workspace, None),
+            "target" => (Sec::TargetRoot, None),
+            other => dep_bucket(other).map_or((Sec::Other, None), |kind| (Sec::Deps(kind), None)),
         };
     }
-    let (idx, bucket) = if keys[0] == "target" && keys.len() >= 3 {
-        (2, dep_bucket(&keys[2]))
-    } else {
-        (0, dep_bucket(&keys[0]))
-    };
-    match bucket {
-        Some(dev) => match keys.get(idx + 1) {
-            None => (Sec::Deps { dev }, None),
-            Some(d) => (Sec::Sub { dev }, Some(d.clone())),
-        },
-        None => (Sec::Other, None),
+    if keys[0] == "workspace" && keys[1] == "dependencies" {
+        return match keys.len() {
+            2 => (Sec::Deps(DepKind::Normal), None),
+            3 => (Sec::Sub(DepKind::Normal), Some(keys[2].clone())),
+            _ => (Sec::Other, None),
+        };
+    }
+    if keys[0] == "target" {
+        if keys.len() == 2 {
+            return (Sec::Target, None);
+        }
+        return match dep_bucket(&keys[2]) {
+            Some(kind) if keys.len() == 3 => (Sec::Deps(kind), None),
+            Some(kind) if keys.len() == 4 => (Sec::Sub(kind), Some(keys[3].clone())),
+            _ => (Sec::Other, None),
+        };
+    }
+    match dep_bucket(&keys[0]) {
+        Some(kind) if keys.len() == 2 => (Sec::Sub(kind), Some(keys[1].clone())),
+        _ => (Sec::Other, None),
     }
 }
 
-fn dep_bucket(name: &str) -> Option<bool> {
+fn dep_bucket(name: &str) -> Option<DepKind> {
+    dep_bucket_tag(name).map(|(kind, _)| kind)
+}
+
+fn dep_bucket_tag(name: &str) -> Option<(DepKind, &'static str)> {
     match name {
-        "dependencies" | "build-dependencies" => Some(false),
-        "dev-dependencies" => Some(true),
+        "dependencies" => Some((DepKind::Normal, "dep")),
+        "build-dependencies" => Some((DepKind::Normal, "build")),
+        "dev-dependencies" => Some((DepKind::Dev, "dev")),
         _ => None,
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StrKind {
-    Single,
-    Multi,
+pub(crate) fn validate_rel_segments(
+    repo: &str,
+    raw: &str,
+    kind: RelPathKind,
+) -> Result<Vec<String>, ToolError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return match kind {
+            RelPathKind::LockRepo => Ok(Vec::new()),
+            RelPathKind::WorkspaceMember => Err(ToolError::InvalidArg(format!(
+                "仓库 {repo} 的 [workspace].members 包含空路径"
+            ))),
+        };
+    }
+    let b = t.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let bad_bs = kind == RelPathKind::WorkspaceMember && t.contains('\\');
+    if t.contains('\0') || t.starts_with('/') || t.starts_with('\\') || drive || bad_bs {
+        return Err(ToolError::InvalidArg(format!(
+            "仓库 {repo} 的相对路径非法或为绝对路径：{raw}"
+        )));
+    }
+    let posix = if kind == RelPathKind::LockRepo {
+        t.replace('\\', "/")
+    } else {
+        t.to_string()
+    };
+    let bad_comp = Path::new(&posix).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if bad_comp {
+        return Err(ToolError::InvalidArg(format!(
+            "仓库 {repo} 的相对路径越界：{raw}"
+        )));
+    }
+    let mut segs = Vec::new();
+    for seg in posix.split('/') {
+        if seg == ".." || (kind == RelPathKind::WorkspaceMember && seg == "**") {
+            return Err(ToolError::InvalidArg(format!(
+                "仓库 {repo} 的路径禁止包含 '{seg}'：{raw}"
+            )));
+        }
+        if !seg.is_empty() && seg != "." {
+            segs.push(seg.to_string());
+        }
+    }
+    Ok(segs)
 }
 
-struct Cursor<'a> {
-    src: &'a str,
-    b: &'a [u8],
-    p: usize,
+fn io_err(path: &Path, detail: impl Into<String>) -> ToolError {
+    ToolError::Io {
+        path: path.display().to_string(),
+        detail: detail.into(),
+    }
 }
 
-impl<'a> Cursor<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.p).copied()
+fn check_dir_no_symlink(path: &Path, symlink_msg: &str) -> Result<bool, ToolError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(io_err(path, symlink_msg)),
+        Ok(m) => Ok(m.file_type().is_dir()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(path, e.to_string())),
     }
-    fn starts(&self, pat: &str) -> bool {
-        self.src.get(self.p..).is_some_and(|s| s.starts_with(pat))
-    }
-    fn eat(&mut self, exp: u8) -> bool {
-        if self.peek() == Some(exp) {
-            self.p += 1;
-            true
-        } else {
-            false
+}
+
+pub(crate) fn resolve_cargo_rel_no_symlink(
+    root: &Path,
+    rel_path: &str,
+) -> Result<Option<String>, ToolError> {
+    let mut cur = root.to_path_buf();
+    let mut clean = Vec::new();
+    for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+        clean.push(seg);
+        cur.push(seg);
+        if !check_dir_no_symlink(&cur, "安全策略拒绝穿越符号链接子仓目录")? {
+            return Ok(None);
         }
     }
-    fn skip_hws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.p += 1;
+    cur.push("Cargo.toml");
+    match fs::symlink_metadata(&cur) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(io_err(&cur, "安全策略拒绝读取符号链接 Cargo.toml"))
         }
+        Ok(_) => {
+            clean.push("Cargo.toml");
+            Ok(Some(clean.join("/")))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(&cur, e.to_string())),
     }
-    fn skip_line(&mut self) {
-        while let Some(ch) = self.peek() {
-            self.p += 1;
-            if ch == b'\n' {
+}
+
+pub(crate) fn expand_workspace_members(
+    root: &Path,
+    repo: &str,
+    repo_rel: &str,
+    members: &[String],
+) -> Result<Vec<String>, ToolError> {
+    let mut expanded = BTreeSet::new();
+    for raw in members {
+        let segs = validate_rel_segments(repo, raw, RelPathKind::WorkspaceMember)?;
+        if segs.is_empty() {
+            continue;
+        }
+        let mut current = vec![repo_rel.to_string()];
+        for seg in &segs {
+            current = step_member_segment(root, &current, seg)?;
+            if current.is_empty() {
                 break;
             }
         }
+        expanded.extend(current.into_iter().filter(|dir| dir != repo_rel));
     }
-    fn skip_ws(&mut self) {
-        loop {
-            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                self.p += 1;
+    Ok(expanded.into_iter().collect())
+}
+
+fn step_member_segment(root: &Path, dirs: &[String], seg: &str) -> Result<Vec<String>, ToolError> {
+    let is_glob = seg.contains('*') || seg.contains('?');
+    let mut next = BTreeSet::new();
+    for dir_rel in dirs {
+        if !is_glob {
+            let cand = format!("{dir_rel}/{seg}");
+            if check_dir_no_symlink(
+                &root.join(&cand),
+                "安全策略拒绝穿越符号链接 workspace 成员目录",
+            )? {
+                next.insert(cand);
             }
-            if self.peek() == Some(b'#') {
-                self.skip_line();
-            } else {
-                break;
-            }
+            continue;
         }
-    }
-    fn read_keys(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        loop {
-            self.skip_hws();
-            let k = match self.peek() {
-                Some(b'"' | b'\'') => self.read_str(),
-                Some(_) => {
-                    let s = self.p;
-                    while matches!(
-                        self.peek(),
-                        Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')
-                    ) {
-                        self.p += 1;
-                    }
-                    (self.p > s).then(|| self.src[s..self.p].to_string())
-                }
-                None => None,
-            };
-            let Some(seg) = k else { break };
-            out.push(seg);
-            self.skip_hws();
-            if !self.eat(b'.') {
-                break;
-            }
-        }
-        out
-    }
-    fn read_val(&mut self) -> TVal {
-        self.skip_hws();
-        match self.peek() {
-            Some(b'"' | b'\'') => self.read_str().map_or(TVal::Other, TVal::Str),
-            Some(b'{') => TVal::Tbl(self.read_inline(0)),
-            Some(b'[') => {
-                self.skip_pair(b'[', b']', 0);
-                TVal::Other
-            }
-            _ => {
-                while !matches!(
-                    self.peek(),
-                    None | Some(b'\n' | b'\r' | b'#' | b',' | b'}' | b']')
-                ) {
-                    self.p += 1;
-                }
-                TVal::Other
-            }
-        }
-    }
-    fn read_inline(&mut self, depth: usize) -> BTreeMap<String, String> {
-        let mut map = BTreeMap::new();
-        if depth > 32 {
-            self.skip_pair(b'{', b'}', 0);
-            return map;
-        }
-        let _ = self.eat(b'{');
-        loop {
-            self.skip_ws();
-            if self.p >= self.b.len() || self.eat(b'}') {
-                break;
-            }
-            let keys = self.read_keys();
-            self.skip_hws();
-            if keys.is_empty() || !self.eat(b'=') {
-                self.p = self.p.saturating_add(1).min(self.b.len());
-                continue;
-            }
-            self.skip_hws();
-            let val = match self.peek() {
-                Some(b'"' | b'\'') => self.read_str().map_or(TVal::Other, TVal::Str),
-                Some(b'{') => {
-                    let _ = self.read_inline(depth + 1);
-                    TVal::Other
-                }
-                Some(b'[') => {
-                    self.skip_pair(b'[', b']', depth + 1);
-                    TVal::Other
-                }
-                _ => self.read_val(),
-            };
-            if keys.len() == 1 {
-                if let TVal::Str(s) = val {
-                    map.insert(keys[0].clone(), s);
-                }
-            }
-            self.skip_ws();
-            let _ = self.eat(b',');
-        }
-        map
-    }
-    fn skip_pair(&mut self, open: u8, close: u8, depth: usize) {
-        if depth > 64 {
-            return;
-        }
-        let _ = self.eat(open);
-        while self.p < self.b.len() {
-            self.skip_ws();
-            match self.peek() {
-                Some(ch) if ch == close => {
-                    self.p += 1;
-                    break;
-                }
-                Some(b'"' | b'\'') => {
-                    let _ = self.read_str();
-                }
-                Some(b'[') => self.skip_pair(b'[', b']', depth + 1),
-                Some(b'{') => self.skip_pair(b'{', b'}', depth + 1),
-                Some(_) => self.p += 1,
-                None => break,
-            }
-        }
-    }
-    fn read_str(&mut self) -> Option<String> {
-        if self.starts("\"\"\"") {
-            self.p += 3;
-            return Some(self.read_basic(StrKind::Multi));
-        }
-        if self.starts("'''") {
-            self.p += 3;
-            return Some(self.read_literal(StrKind::Multi));
-        }
-        if self.eat(b'"') {
-            return Some(self.read_basic(StrKind::Single));
-        }
-        if self.eat(b'\'') {
-            return Some(self.read_literal(StrKind::Single));
-        }
-        None
-    }
-    fn read_literal(&mut self, kind: StrKind) -> String {
-        if kind == StrKind::Multi {
-            let _ = self.eat(b'\r');
-            let _ = self.eat(b'\n');
-        }
-        let start = self.p;
-        while self.p < self.b.len() {
-            if kind == StrKind::Multi {
-                if self.starts("'''") && self.b.get(self.p + 3) != Some(&b'\'') {
-                    let out = self.src.get(start..self.p).unwrap_or("").to_string();
-                    self.p += 3;
-                    return out;
-                }
-            } else if self.peek() == Some(b'\'') {
-                let out = self.src.get(start..self.p).unwrap_or("").to_string();
-                self.p += 1;
-                return out;
-            } else if self.peek() == Some(b'\n') {
-                break;
-            }
-            self.p += 1;
-        }
-        self.src.get(start..self.p).unwrap_or("").to_string()
-    }
-    fn read_basic(&mut self, kind: StrKind) -> String {
-        if kind == StrKind::Multi {
-            let _ = self.eat(b'\r');
-            let _ = self.eat(b'\n');
-        }
-        let (mut out, mut chunk) = (String::new(), self.p);
-        while self.p < self.b.len() {
-            if kind == StrKind::Multi
-                && self.starts("\"\"\"")
-                && self.b.get(self.p + 3) != Some(&b'"')
+        let dir_path = root.join(dir_rel);
+        let rd = match fs::read_dir(&dir_path) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_err(&dir_path, e.to_string())),
+        };
+        for entry_res in rd {
+            let entry = entry_res.map_err(|e| io_err(&dir_path, e.to_string()))?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            if wildcard_match(seg, name)
+                && check_dir_no_symlink(
+                    &entry.path(),
+                    "安全策略拒绝穿越符号链接 workspace 成员目录",
+                )?
             {
-                out.push_str(self.src.get(chunk..self.p).unwrap_or(""));
-                self.p += 3;
-                return out;
-            }
-            match self.peek() {
-                Some(b'"') if kind == StrKind::Single => {
-                    out.push_str(self.src.get(chunk..self.p).unwrap_or(""));
-                    self.p += 1;
-                    return out;
-                }
-                Some(b'\n') if kind == StrKind::Single => break,
-                Some(b'\\') => {
-                    out.push_str(self.src.get(chunk..self.p).unwrap_or(""));
-                    self.p += 1;
-                    self.decode_esc(&mut out, kind);
-                    chunk = self.p;
-                }
-                _ => self.p += 1,
+                next.insert(format!("{dir_rel}/{name}"));
             }
         }
-        out.push_str(self.src.get(chunk..self.p).unwrap_or(""));
-        out
     }
-    fn decode_esc(&mut self, out: &mut String, kind: StrKind) {
-        let Some(esc) = self.peek() else { return };
-        if kind == StrKind::Multi && matches!(esc, b' ' | b'\t' | b'\r' | b'\n') {
-            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                self.p += 1;
-            }
-            return;
+    Ok(next.into_iter().collect())
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti, mut star_pi, mut star_ti) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
         }
-        self.p += 1;
-        match esc {
-            b'b' => out.push('\u{0008}'),
-            b't' => out.push('\t'),
-            b'n' => out.push('\n'),
-            b'f' => out.push('\u{000C}'),
-            b'r' => out.push('\r'),
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'u' | b'U' => {
-                let end = self.p.saturating_add(if esc == b'u' { 4 } else { 8 });
-                if let Some(ch) = self
-                    .src
-                    .get(self.p..end)
-                    .and_then(|h| u32::from_str_radix(h, 16).ok())
-                    .and_then(char::from_u32)
-                {
-                    out.push(ch);
-                    self.p = end;
-                }
-            }
-            other => out.push(char::from(other)),
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{parse_cargo_manifest, validate_rel_segments, wildcard_match, RelPathKind};
+
+    #[test]
+    fn parses_root_target_workspace_dotted_keys_and_members() {
+        let toml = concat!(
+            "dependencies.decimalx = { path = \"../../type/decimalx\" }\n",
+            "dev-dependencies.temporal = \"0.1\"\n",
+            "build-dependencies.kernel.path = \"../../type/kernel\"\n",
+            "target.'cfg(all())'.dependencies.domainx = { path = \"../../type/domainx\" }\n",
+            "workspace.dependencies.ws_alias = { package = \"redisx\", version = \"0.2\" }\n",
+            "workspace.members = [\n  \"crates/sub-\\u0061\",\n  # 注释\n  'crates/*',\n]\n",
+            "[package]\nname = \"demo\"\n",
+            "[target.'cfg(unix)']\ndependencies.clickhousex = \"0.2\"\n",
+            "dev-dependencies.kafkax = { path = \"../kafkax\" }\nbuild-dependencies.natsx = \"0.2\"\n",
+            "[workspace]\nmembers = [\"extra/mod\"]\n",
+            "dependencies.postgresx = { path = \"../../infra/postgresx\" }\n",
+        );
+        let m = parse_cargo_manifest(toml);
+        assert_eq!(m.pkg_name.as_deref(), Some("demo"), "应解析 [package].name");
+        assert_eq!(
+            m.workspace_members,
+            vec!["crates/sub-a", "crates/*", "extra/mod"],
+            "应解析 members"
+        );
+        let pkgs: BTreeSet<&str> = m.deps.iter().map(|d| d.pkg.as_str()).collect();
+        for exp in [
+            "decimalx",
+            "temporal",
+            "kernel",
+            "domainx",
+            "redisx",
+            "clickhousex",
+            "kafkax",
+            "natsx",
+            "postgresx",
+        ] {
+            assert!(pkgs.contains(exp), "应提取依赖 {exp}，实际={pkgs:?}");
         }
+        assert!(
+            validate_rel_segments("a", "../escape", RelPathKind::WorkspaceMember).is_err(),
+            "应拒绝 '..'"
+        );
+        assert!(
+            validate_rel_segments("a", "/etc", RelPathKind::WorkspaceMember).is_err(),
+            "应拒绝绝对路径"
+        );
+        assert!(
+            wildcard_match("crates-*", "crates-core") && !wildcard_match("crates-*", "other"),
+            "通配匹配应生效"
+        );
     }
 }

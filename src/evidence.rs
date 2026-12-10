@@ -1,13 +1,11 @@
 //! GUDS 证据回执校验与新鲜度门禁引擎。
 //!
-//! [INPUT]: 依赖 `crate::error`、`crate::json` 与 `crate::read_json_file`，校验 `ci-check-evidence/v1` 证据回执文件或契约证据预检夹具。
+//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::probe_optional_path` 与 `crate::read_json_file`，校验 `ci-check-evidence/v1` 证据回执文件或契约证据预检夹具。
 //! [OUTPUT]: 导出 `check_evidence`，执行缺证必拒、必填字段、五态枚举、实盘准入、`STALE` 映射与 RFC 3339 过期窗口校验。
 //! [POS]: `guds-validator` 的证据完备性与新鲜度校验核心引擎。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,11 +35,35 @@ struct ReceiptCtx<'a> {
     now_ns: Option<i128>,
 }
 
+const CODE_INVALID: &str = "GUDS.EVIDENCE.INVALID";
+const CODE_STALE: &str = "GUDS.EVIDENCE.STALE";
+
+impl ReceiptCtx<'_> {
+    fn push(self, findings: &mut Vec<Finding>, code: &str, field: &str, msg: impl Into<String>) {
+        let path = if field.is_empty() {
+            self.path_prefix.to_string()
+        } else if self.path_prefix.is_empty() {
+            field.to_string()
+        } else {
+            format!("{}.{field}", self.path_prefix)
+        };
+        findings.push(Finding::new(code, self.file_rel, path, msg));
+    }
+
+    fn invalid(self, findings: &mut Vec<Finding>, field: &str, msg: impl Into<String>) {
+        self.push(findings, CODE_INVALID, field, msg);
+    }
+
+    fn stale(self, findings: &mut Vec<Finding>, field: &str, msg: impl Into<String>) {
+        self.push(findings, CODE_STALE, field, msg);
+    }
+}
+
 /// 校验 GUDS 验证证据回执文件或契约证据预检夹具。
 ///
 /// 实盘模式（`--evidence-file`）强制 `schema == "ci-check-evidence/v1"`、必填字段、合法五态、
-/// 放行裁定（拒绝 `FAIL`/`BLOCKED`/`INCONCLUSIVE`、无 `approval_ref` 的 `NOT_APPLICABLE`、
-/// `PASS && exit_code != 0`、`STALE` 及缺失/已过期的过期时间字段，未传 `now_utc` 时取当前系统 UTC 时间）；
+/// 仅 `result == "PASS"` 且 `exit_code == 0` 放行（拒绝 `NOT_APPLICABLE`/`FAIL`/`BLOCKED`/`INCONCLUSIVE`、
+/// 非法 `commit_sha`/`head_sha`/`candidate_sha`、`STALE` 及缺失/已过期的过期时间字段，未传 `now_utc` 时取当前系统 UTC 时间）；
 /// 未传 `evidence_file` 且非 `require_evidence` 时校验 `contracts_dir/guds-evidence-fixtures-v1.json`。
 ///
 /// # Errors
@@ -67,7 +89,7 @@ pub fn check_evidence(
     if let Some(ev_path) = evidence_file {
         summary.insert("mode".into(), JsonValue::Str("evidence_file".into()));
         let file_rel = rel_display(root, ev_path);
-        if is_not_found(ev_path) {
+        if !crate::probe_optional_path(ev_path)? {
             findings.push(Finding::new(
                 "GUDS.EVIDENCE.MISSING",
                 &file_rel,
@@ -111,7 +133,7 @@ pub fn check_evidence(
     summary.insert("mode".into(), JsonValue::Str("fixtures".into()));
     let fixtures_path = contracts_dir.join(EVIDENCE_FIXTURES_FILE);
     let fixtures_rel = rel_display(root, &fixtures_path);
-    if is_not_found(&fixtures_path) {
+    if !crate::probe_optional_path(&fixtures_path)? {
         findings.push(Finding::new(
             "GUDS.EVIDENCE.MISSING",
             &fixtures_rel,
@@ -131,13 +153,7 @@ pub fn check_evidence(
 
 fn validate_evidence_receipt(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec<Finding>) {
     if doc.as_object().is_none() {
-        push_ev(
-            findings,
-            "GUDS.EVIDENCE.INVALID",
-            ctx,
-            "",
-            "证据回执根节点必须为 JSON 对象",
-        );
+        ctx.invalid(findings, "", "证据回执根节点必须为 JSON 对象");
         return;
     }
     validate_core_fields(doc, ctx, findings);
@@ -149,43 +165,45 @@ fn validate_evidence_receipt(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mu
 fn validate_core_fields(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec<Finding>) {
     match doc.get("schema").and_then(JsonValue::as_str) {
         Some("ci-check-evidence/v1") => {}
-        Some(other) => push_ev(
+        Some(other) => ctx.invalid(
             findings,
-            "GUDS.EVIDENCE.INVALID",
-            ctx,
             "schema",
             format!("证据回执 schema 非法：{other}，期望 ci-check-evidence/v1"),
         ),
-        None => push_ev(
-            findings,
-            "GUDS.EVIDENCE.INVALID",
-            ctx,
-            "schema",
-            "证据回执缺失必填字符串字段 schema",
-        ),
+        None => ctx.invalid(findings, "schema", "证据回执缺失必填字符串字段 schema"),
     }
     for field in ["check_id", "started_at", "finished_at"] {
         if non_empty_str(doc.get(field)).is_none() {
-            push_ev(
+            ctx.invalid(
                 findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
                 field,
                 format!("证据回执缺失必填非空字符串字段 {field}"),
             );
         }
     }
-    if let Some(sv) = doc.get("summary") {
-        if !matches!(sv, JsonValue::Null | JsonValue::Object(_)) {
-            push_ev(
-                findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
-                "summary",
-                "证据回执字段 summary 必须为 JSON 对象",
-            );
+    for field in ["commit_sha", "head_sha", "candidate_sha"] {
+        if let Some(raw) = doc.get(field).filter(|v| !matches!(v, JsonValue::Null)) {
+            if !raw.as_str().is_some_and(is_valid_commit_hex) {
+                ctx.invalid(
+                    findings,
+                    field,
+                    format!("证据回执字段 {field} 必须为非全零 40 或 64 位小写十六进制 SHA"),
+                );
+            }
         }
     }
+    if let Some(sv) = doc.get("summary") {
+        if !matches!(sv, JsonValue::Null | JsonValue::Object(_)) {
+            ctx.invalid(findings, "summary", "证据回执字段 summary 必须为 JSON 对象");
+        }
+    }
+}
+
+fn is_valid_commit_hex(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && s.bytes().any(|b| b != b'0')
 }
 
 fn validate_time_bounds(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec<Finding>) {
@@ -193,10 +211,8 @@ fn validate_time_bounds(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec
         non_empty_str(doc.get(field)).and_then(|s| {
             let parsed = parse_rfc3339_ns(s);
             if parsed.is_none() {
-                push_ev(
+                ctx.invalid(
                     findings,
-                    "GUDS.EVIDENCE.INVALID",
-                    ctx,
                     field,
                     format!("证据回执 {field} 不是合法 RFC 3339 时间戳：{s}"),
                 );
@@ -208,10 +224,8 @@ fn validate_time_bounds(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec
     let finished_ns = parse_field("finished_at");
     if let (Some(st), Some(fin)) = (started_ns, finished_ns) {
         if fin < st {
-            push_ev(
+            ctx.invalid(
                 findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
                 "finished_at",
                 "证据回执 finished_at 早于 started_at",
             );
@@ -226,10 +240,8 @@ fn validate_result_and_exit<'a>(
 ) -> (Option<&'a str>, Option<i64>) {
     let exit_code = doc.get("exit_code").and_then(JsonValue::as_i64);
     if !exit_code.is_some_and(|v| v >= 0) {
-        push_ev(
+        ctx.invalid(
             findings,
-            "GUDS.EVIDENCE.INVALID",
-            ctx,
             "exit_code",
             "证据回执缺失必填非负整数字段 exit_code",
         );
@@ -241,61 +253,35 @@ fn validate_result_and_exit<'a>(
         Some(res) => {
             let code = match ctx.mode {
                 ReceiptMode::FixtureSchema => "GUDS.SCHEMA.INCOMPATIBLE",
-                ReceiptMode::EnforceGate => "GUDS.EVIDENCE.INVALID",
+                ReceiptMode::EnforceGate => CODE_INVALID,
             };
-            push_ev(
+            ctx.push(
                 findings,
                 code,
-                ctx,
                 "result",
                 format!("证据顶层 result 值非法：{res}，仅允许五态 PASS/FAIL/BLOCKED/INCONCLUSIVE/NOT_APPLICABLE"),
             );
         }
-        None => push_ev(
-            findings,
-            "GUDS.EVIDENCE.INVALID",
-            ctx,
-            "result",
-            "证据回执缺失必填字段 result",
-        ),
+        None => ctx.invalid(findings, "result", "证据回执缺失必填字段 result"),
     }
 
     if result_str == Some("PASS") && exit_code != Some(0) {
-        push_ev(
+        ctx.invalid(
             findings,
-            "GUDS.EVIDENCE.INVALID",
-            ctx,
             "exit_code",
             format!("证据声明 result 为 PASS，但 exit_code 不是 0（实际：{exit_code:?}）"),
         );
     }
 
     if ctx.mode == ReceiptMode::EnforceGate {
-        match result_str {
-            Some(res @ ("FAIL" | "BLOCKED" | "INCONCLUSIVE")) => push_ev(
+        if let Some(res @ ("NOT_APPLICABLE" | "FAIL" | "BLOCKED" | "INCONCLUSIVE")) = result_str {
+            ctx.invalid(
                 findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
                 "result",
-                format!("实盘门禁拒绝非 PASS 证据裁定：{res}（exit_code={exit_code:?}）"),
-            ),
-            Some("NOT_APPLICABLE") => {
-                let approved = non_empty_str(doc.get("approval_ref")).is_some()
-                    || doc
-                        .get("summary")
-                        .and_then(|s| non_empty_str(s.get("approval_ref")))
-                        .is_some();
-                if !approved {
-                    push_ev(
-                        findings,
-                        "GUDS.EVIDENCE.INVALID",
-                        ctx,
-                        "approval_ref",
-                        "证据裁定为 NOT_APPLICABLE 但缺少非空 approval_ref 审批引用，拒绝放行",
-                    );
-                }
-            }
-            _ => {}
+                format!(
+                    "实盘门禁仅允许 result=PASS 且 exit_code=0 放行，拒绝裁定：{res}（exit_code={exit_code:?}）"
+                ),
+            );
         }
     }
     (result_str, exit_code)
@@ -309,19 +295,25 @@ fn validate_freshness_and_expiry(
     findings: &mut Vec<Finding>,
 ) {
     let summary_obj = doc.get("summary").and_then(JsonValue::as_object);
-    let freshness = summary_obj
-        .and_then(|m| m.get("guds_freshness_status"))
-        .and_then(JsonValue::as_str)
-        .map(str::trim);
+    let raw_freshness = summary_obj.and_then(|m| m.get("guds_freshness_status"));
+    let freshness = raw_freshness.and_then(JsonValue::as_str).map(str::trim);
     let expires_at = non_empty_str(doc.get("expires_at"));
     let summary_vu = summary_obj.and_then(|m| non_empty_str(m.get("valid_until")));
 
+    if let Some(val) = raw_freshness.filter(|v| !matches!(v, JsonValue::Null)) {
+        if !matches!(val.as_str().map(str::trim), Some("FRESH" | "STALE")) {
+            ctx.invalid(
+                findings,
+                "summary.guds_freshness_status",
+                "证据 summary.guds_freshness_status 仅允许 FRESH 或 STALE",
+            );
+        }
+    }
+
     if freshness == Some("STALE") {
         if result_str != Some("FAIL") || exit_code != Some(1) {
-            push_ev(
+            ctx.invalid(
                 findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
                 "summary.guds_freshness_status",
                 "summary.guds_freshness_status 为 STALE 时，顶层 result 必须为 FAIL 且 exit_code 必须为 1",
             );
@@ -334,25 +326,30 @@ fn validate_freshness_and_expiry(
             _ => false,
         };
         if !synced {
-            push_ev(
+            ctx.stale(
                 findings,
-                "GUDS.EVIDENCE.STALE",
-                ctx,
                 "expires_at",
                 "STALE 映射必须同时提供相等的 expires_at 与 summary.valid_until",
             );
         }
         if ctx.mode == ReceiptMode::EnforceGate {
-            push_ev(
+            ctx.stale(
                 findings,
-                "GUDS.EVIDENCE.STALE",
-                ctx,
                 "summary.guds_freshness_status",
                 "证据 summary.guds_freshness_status 为 STALE，实盘门禁禁止放行",
             );
         }
     }
 
+    validate_expiry_timestamps(doc, summary_obj, ctx, findings);
+}
+
+fn validate_expiry_timestamps(
+    doc: &JsonValue,
+    summary_obj: Option<&BTreeMap<String, JsonValue>>,
+    ctx: ReceiptCtx<'_>,
+    findings: &mut Vec<Finding>,
+) {
     let expiry_fields = [
         ("expires_at", doc.get("expires_at")),
         ("valid_until", doc.get("valid_until")),
@@ -368,10 +365,8 @@ fn validate_freshness_and_expiry(
         };
         present += 1;
         let Some(raw_ts) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            push_ev(
+            ctx.invalid(
                 findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
                 field,
                 format!("证据过期时间字段 {field} 必须为非空 RFC 3339 字符串"),
             );
@@ -380,29 +375,24 @@ fn validate_freshness_and_expiry(
         match parse_rfc3339_ns(raw_ts) {
             Some(ts_ns) => {
                 if ctx.now_ns.is_some_and(|now| now >= ts_ns) {
-                    push_ev(
+                    ctx.stale(
                         findings,
-                        "GUDS.EVIDENCE.STALE",
-                        ctx,
                         field,
                         format!("证据已过期：当前参考时间已达到或超过 {field}（{raw_ts}）"),
                     );
                 }
             }
-            None => push_ev(
+            None => ctx.invalid(
                 findings,
-                "GUDS.EVIDENCE.INVALID",
-                ctx,
                 field,
                 format!("证据过期时间字段 {field} 不是合法 RFC 3339 时间戳：{raw_ts}"),
             ),
         }
     }
     if ctx.mode == ReceiptMode::EnforceGate && present == 0 {
-        push_ev(
+        ctx.push(
             findings,
             "GUDS.EVIDENCE.MISSING_EXPIRY",
-            ctx,
             "expires_at",
             "实盘证据缺失必需的过期时间字段（expires_at / valid_until / summary.valid_until）",
         );
@@ -616,27 +606,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719_468
 }
 
-fn push_ev(
-    findings: &mut Vec<Finding>,
-    code: &str,
-    ctx: ReceiptCtx<'_>,
-    field: &str,
-    msg: impl Into<String>,
-) {
-    let path = if field.is_empty() {
-        ctx.path_prefix.to_string()
-    } else if ctx.path_prefix.is_empty() {
-        field.to_string()
-    } else {
-        format!("{}.{field}", ctx.path_prefix)
-    };
-    findings.push(Finding::new(code, ctx.file_rel, path, msg));
-}
-
-fn is_not_found(path: &Path) -> bool {
-    matches!(fs::symlink_metadata(path), Err(ref err) if err.kind() == ErrorKind::NotFound)
-}
-
 fn non_empty_str(val: Option<&JsonValue>) -> Option<&str> {
     val.and_then(JsonValue::as_str)
         .map(str::trim)
@@ -729,5 +698,39 @@ mod tests {
                 "缺过期时间须报 MISSING_EXPIRY"
             );
         }
+        let na = parse_json(
+            r#"{"schema":"ci-check-evidence/v1","check_id":"c1","result":"NOT_APPLICABLE","exit_code":0,"approval_ref":"DDR-057","started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","commit_sha":"ABCDEF0123456789abcdef0123456789abcdef01"}"#,
+        );
+        assert!(na.is_ok(), "测试 JSON 应合法");
+        if let Ok(doc) = na {
+            let mut findings = Vec::new();
+            let ctx = ReceiptCtx {
+                file_rel: "ev.json",
+                path_prefix: "$",
+                mode: ReceiptMode::EnforceGate,
+                now_ns: parse_rfc3339_ns("2026-12-10T00:00:00Z"),
+            };
+            validate_evidence_receipt(&doc, ctx, &mut findings);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.path == "$.result" && f.code == "GUDS.EVIDENCE.INVALID"),
+                "EnforceGate 必须拒绝 NOT_APPLICABLE"
+            );
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.path == "$.commit_sha" && f.code == "GUDS.EVIDENCE.INVALID"),
+                "大写 commit_sha 必须报 GUDS.EVIDENCE.INVALID"
+            );
+        }
+        assert!(
+            is_valid_commit_hex("a58c4fc8822bda4ff888966b66c24df6ba9f1409")
+                && is_valid_commit_hex(
+                    "01c5851e4dde74942db4b4c5b513ea443d21c6f0d17c658435da4b7f5e23f76f"
+                )
+                && !is_valid_commit_hex("0000000000000000000000000000000000000000"),
+            "commit SHA 校验须仅接受非全零 40/64 位小写 hex"
+        );
     }
 }

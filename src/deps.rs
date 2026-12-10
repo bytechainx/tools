@@ -1,24 +1,26 @@
 //! GUDS 跨仓依赖图、FL-01 禁止边、白名单越权边与显式 DFS 判环引擎。
 //!
-//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::read_json_file` 与 `crate::read_utf8_no_symlink`，解析 `crates.lock.json`、`edge-roster.json` 与子仓 `Cargo.toml`。
+//! [INPUT]: 依赖 `crate::cargo_toml`、`crate::error`、`crate::json`、`crate::read_json_file` 与 `crate::read_contained_utf8_no_symlink`，解析 `crates.lock.json`、`edge-roster.json` 与子仓根/工作区成员 `Cargo.toml`。
 //! [OUTPUT]: 导出 `parse_cargo_deps`、`detect_cycles` 与 `check_dependencies`，校验节点引用、禁止边、白名单越权边并检测全部简单依赖环。
 //! [POS]: `guds-validator` 的依赖图合规与循环依赖阻断核心引擎。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use crate::cargo_toml::parse_cargo_manifest;
+use crate::cargo_toml::{
+    expand_workspace_members, parse_cargo_manifest, resolve_cargo_rel_no_symlink,
+    validate_rel_segments, CargoManifest, RelPathKind,
+};
 use crate::error::{Finding, ToolError};
 use crate::json::JsonValue;
 
 /// 防止极端稠密图组合爆炸的最大记录环数量上限。
 const MAX_RECORDED_CYCLES: usize = 1024;
-
 /// Feature 008 规定的基础类型层内合法基线边（允许于 `type-unification-edges/v1` 名册中）。
 const F008_BASELINE: &[(&str, &str)] = &[("decimalx", "kernel"), ("domainx", "decimalx")];
+/// FL-01 基础设施层禁连基础类型层的默认诊断说明。
+const FL01_REASON: &str = "FL-01 infra 层严禁依赖 type 层";
 
 /// 轻量扫描 `Cargo.toml` 文本，提取全部真实依赖包名（`package = "..."` 替换本地别名）。
 pub fn parse_cargo_deps(toml_text: &str) -> Vec<String> {
@@ -100,19 +102,21 @@ pub fn detect_cycles(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String
     unique.into_values().collect()
 }
 
-/// 校验受管仓依赖图：检查路径安全、缺失节点引用、FL-01 禁止边、白名单越权边与跨仓循环依赖。
+/// 校验受管仓依赖图：检查路径安全、缺失节点引用、FL-01/自定义禁止边、白名单越权边与跨仓循环依赖。
 ///
 /// # Errors
 ///
-/// 当 `crates.lock.json` 中包含越界或绝对 `path` 时返回 `ToolError::InvalidArg`；
-/// 当 `lock_file`、指定的 `edge_roster` 或子仓 `Cargo.toml` 为符号链接、无法读取或解析失败时返回 `ToolError`。
+/// 当 `crates.lock.json` 结构非法或包含缺失 `name` 的条目时返回 `ToolError::Parse`；
+/// 当 `crates.lock.json` 的 `path` 或 `[workspace].members` 包含越界或绝对路径时返回 `ToolError::InvalidArg`；
+/// 当 `lock_file`、指定的 `edge_roster` 或子仓/工作区成员 `Cargo.toml` 为符号链接、无法读取或解析失败时返回 `ToolError`。
 pub fn check_dependencies(
     root: &Path,
     lock_file: &Path,
     edge_roster: Option<&Path>,
     scan_cargo: bool,
 ) -> Result<(Vec<Finding>, JsonValue), ToolError> {
-    let (nodes, entries) = parse_lock_repos(&crate::read_json_file(lock_file)?)?;
+    let lock_doc = crate::read_json_file(lock_file)?;
+    let (nodes, entries) = parse_lock_repos(&lock_doc, lock_file)?;
     let roster = match edge_roster {
         Some(rp) => load_edge_roster(&crate::read_json_file(rp)?, &rel(root, rp)),
         None => EdgeRoster::default(),
@@ -160,8 +164,10 @@ pub fn check_dependencies(
         ("cargo_manifests_scanned", scanned),
         ("finding_count", findings.len()),
     ] {
-        let n = i64::try_from(v).unwrap_or(i64::MAX);
-        summary.insert(k.into(), JsonValue::Int(n));
+        summary.insert(
+            k.into(),
+            JsonValue::Int(i64::try_from(v).unwrap_or(i64::MAX)),
+        );
     }
     let cycs = cycles
         .iter()
@@ -180,71 +186,84 @@ pub fn check_dependencies(
 struct EdgeRoster {
     is_type_unification: bool,
     type_crates: BTreeSet<String>,
-    forbidden: BTreeSet<(String, String)>,
+    forbidden: BTreeMap<(String, String), String>,
     explicit_unauth: BTreeSet<(String, String)>,
     strict_allowed: Option<BTreeSet<(String, String)>>,
     type_allowed: BTreeSet<(String, String)>,
     roster_edges: Vec<(String, String, String)>,
 }
 
-type LockEntries = (BTreeSet<String>, Vec<(String, String)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestOrigin {
+    Root,
+    WorkspaceMember,
+}
 
-fn parse_lock_repos(lock_doc: &JsonValue) -> Result<LockEntries, ToolError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthFlag {
+    True,
+    False,
+    Unset,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RosterMode {
+    WithAllowedEdges,
+    EdgesOnly,
+}
+
+type LockEntries = (BTreeSet<String>, Vec<(String, String)>);
+type ScannedManifest = (String, String, ManifestOrigin, CargoManifest);
+
+fn parse_err(path: &str, detail: impl Into<String>) -> ToolError {
+    ToolError::Parse {
+        path: path.to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn parse_lock_repos(lock_doc: &JsonValue, lock_path: &Path) -> Result<LockEntries, ToolError> {
+    let p_str = lock_path.display().to_string();
+    let Some(arr) = lock_doc
+        .get("repos")
+        .or_else(|| lock_doc.get("crates"))
+        .and_then(JsonValue::as_array)
+    else {
+        return Err(parse_err(
+            &p_str,
+            "crates.lock.json 缺少有效的 repos/crates 数组",
+        ));
+    };
     let (mut nodes, mut entries) = (BTreeSet::new(), Vec::new());
-    let repos = lock_doc.get("repos").or_else(|| lock_doc.get("crates"));
-    for item in repos.and_then(JsonValue::as_array).into_iter().flatten() {
-        let Some(name) = str_field(item, "name")
-            .map(norm_repo)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
+    for (idx, item) in arr.iter().enumerate() {
+        if item.as_object().is_none() {
+            return Err(parse_err(
+                &p_str,
+                format!("crates.lock.json 第 {idx} 条目不是合法 JSON 对象"),
+            ));
+        }
+        let Some(name) = norm_field(item, "name") else {
+            return Err(parse_err(
+                &p_str,
+                format!("crates.lock.json 第 {idx} 条目缺少有效的非空 name 字符串"),
+            ));
         };
-        let path = match item.get("path").and_then(JsonValue::as_str) {
-            Some(raw_p) => validate_lock_rel_path(&name, raw_p)?,
-            None => String::new(),
+        let path = match item.get("path") {
+            None | Some(JsonValue::Null) => String::new(),
+            Some(JsonValue::Str(raw_p)) => {
+                validate_rel_segments(&name, raw_p, RelPathKind::LockRepo)?.join("/")
+            }
+            Some(_) => {
+                return Err(parse_err(
+                    &p_str,
+                    format!("crates.lock.json 仓库 {name} 的 path 必须为字符串"),
+                ));
+            }
         };
         nodes.insert(name.clone());
         entries.push((name, path));
     }
     Ok((nodes, entries))
-}
-
-fn validate_lock_rel_path(repo: &str, raw: &str) -> Result<String, ToolError> {
-    let t = raw.trim();
-    if t.is_empty() {
-        return Ok(String::new());
-    }
-    let b = t.as_bytes();
-    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    if t.contains('\0') || t.starts_with('/') || t.starts_with('\\') || drive {
-        return Err(ToolError::InvalidArg(format!(
-            "crates.lock.json 仓库 {repo} 的 path 不允许为绝对路径或含非法字节：{raw}"
-        )));
-    }
-    let posix = t.replace('\\', "/");
-    let mut parts = Vec::new();
-    for seg in posix.split('/') {
-        if seg == ".." {
-            return Err(ToolError::InvalidArg(format!(
-                "crates.lock.json 仓库 {repo} 的 path 包含非法越界父目录 '..'：{raw}"
-            )));
-        }
-        if !seg.is_empty() && seg != "." {
-            parts.push(seg);
-        }
-    }
-    let bad = Path::new(&posix).components().any(|c| {
-        matches!(
-            c,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    });
-    if bad {
-        return Err(ToolError::InvalidArg(format!(
-            "crates.lock.json 仓库 {repo} 的 path 越界：{raw}"
-        )));
-    }
-    Ok(parts.join("/"))
 }
 
 fn scan_local_cargo_edges(
@@ -264,74 +283,94 @@ fn scan_local_cargo_edges(
     }
     for (f, t) in roster
         .forbidden
-        .iter()
+        .keys()
         .chain(&roster.explicit_unauth)
         .chain(&roster.type_allowed)
     {
         aliases.entry(norm_key(f)).or_insert_with(|| f.clone());
         aliases.entry(norm_key(t)).or_insert_with(|| t.clone());
     }
-    let mut manifests = Vec::new();
+    let (mut manifests, mut member_pkgs) =
+        (Vec::new(), BTreeMap::<String, BTreeSet<String>>::new());
     for (name, rel_path) in entries {
-        if rel_path.is_empty() {
-            continue;
+        if !rel_path.is_empty() {
+            scan_repo_manifests(
+                root,
+                name,
+                rel_path,
+                &mut aliases,
+                &mut member_pkgs,
+                &mut manifests,
+            )?;
         }
-        let Some(cargo) = resolve_cargo_no_symlink(root, rel_path)? else {
-            continue;
-        };
-        let parsed = parse_cargo_manifest(&crate::read_utf8_no_symlink(&cargo)?);
-        if let Some(pkg) = parsed.pkg_name.as_deref() {
-            aliases.insert(norm_key(pkg), name.clone());
-        }
-        manifests.push((name.clone(), rel(root, &cargo), parsed));
     }
     let scanned = manifests.len();
-    for (repo, src, manifest) in manifests {
+    for (repo, src, origin, manifest) in manifests {
         for dep in manifest.deps {
-            let Some(target) = aliases.get(&norm_key(&dep.pkg)) else {
+            let dep_key = norm_key(&dep.pkg);
+            let Some(target) = aliases.get(&dep_key) else {
                 continue;
             };
-            // Cargo 集成测试仅在 [dev-dependencies] 显式 path = "." 且自引用时豁免
-            if dep.is_dev && *target == repo && dep.is_dot_path() {
-                continue;
+            if *target == repo {
+                let is_member_ref = member_pkgs
+                    .get(&repo)
+                    .is_some_and(|pkgs| pkgs.contains(&dep_key));
+                if origin == ManifestOrigin::WorkspaceMember
+                    || is_member_ref
+                    || (dep.is_dev && dep.is_dot_path())
+                {
+                    continue;
+                }
             }
-            let key = (repo.clone(), target.clone());
-            edges.entry(key).or_insert_with(|| src.clone());
+            edges
+                .entry((repo.clone(), target.clone()))
+                .or_insert_with(|| src.clone());
         }
     }
     Ok(scanned)
 }
 
-fn resolve_cargo_no_symlink(root: &Path, rel_path: &str) -> Result<Option<PathBuf>, ToolError> {
-    let mut cur = root.to_path_buf();
-    for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(ToolError::Io {
-                    path: cur.display().to_string(),
-                    detail: String::from("安全策略拒绝穿越符号链接子仓目录"),
-                });
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(ToolError::Io {
-                    path: cur.display().to_string(),
-                    detail: e.to_string(),
-                });
+fn scan_repo_manifests(
+    root: &Path,
+    name: &str,
+    rel_path: &str,
+    aliases: &mut BTreeMap<String, String>,
+    member_pkgs: &mut BTreeMap<String, BTreeSet<String>>,
+    manifests: &mut Vec<ScannedManifest>,
+) -> Result<(), ToolError> {
+    let Some(cargo_rel) = resolve_cargo_rel_no_symlink(root, rel_path)? else {
+        return Ok(());
+    };
+    let parsed = parse_cargo_manifest(&crate::read_contained_utf8_no_symlink(root, &cargo_rel)?);
+    let root_pkg_key = parsed.pkg_name.as_deref().map(norm_key);
+    if let Some(ref key) = root_pkg_key {
+        aliases.insert(key.clone(), name.to_string());
+    }
+    let member_dirs = expand_workspace_members(root, name, rel_path, &parsed.workspace_members)?;
+    manifests.push((name.to_string(), cargo_rel, ManifestOrigin::Root, parsed));
+    for member_rel in member_dirs {
+        let Some(m_cargo) = resolve_cargo_rel_no_symlink(root, &member_rel)? else {
+            continue;
+        };
+        let m_parsed =
+            parse_cargo_manifest(&crate::read_contained_utf8_no_symlink(root, &m_cargo)?);
+        if let Some(pkg) = m_parsed.pkg_name.as_deref() {
+            let pk = norm_key(pkg);
+            aliases
+                .entry(pk.clone())
+                .or_insert_with(|| name.to_string());
+            if root_pkg_key.as_deref() != Some(pk.as_str()) && pk != norm_key(name) {
+                member_pkgs.entry(name.to_string()).or_default().insert(pk);
             }
         }
+        manifests.push((
+            name.to_string(),
+            m_cargo,
+            ManifestOrigin::WorkspaceMember,
+            m_parsed,
+        ));
     }
-    cur.push("Cargo.toml");
-    match fs::symlink_metadata(&cur) {
-        Ok(_) => Ok(Some(cur)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ToolError::Io {
-            path: cur.display().to_string(),
-            detail: e.to_string(),
-        }),
-    }
+    Ok(())
 }
 
 fn evaluate_edge(
@@ -354,23 +393,45 @@ fn evaluate_edge(
         let msg = format!("依赖边 {from} -> {to} 缺失 crates.lock.json 引用：{d}");
         findings.push(Finding::new("GUDS.DEPENDENCY.MISSING_REF", src, &key, msg));
     }
-    if roster.forbidden.contains(&pair) {
-        let m = format!("命中禁止依赖边：{from} -> {to}（FL-01 infra 层严禁依赖 type 层）");
-        findings.push(Finding::new("GUDS.DEPENDENCY.FORBIDDEN", src, &key, m));
+    if let Some(reason) = roster.forbidden.get(&pair) {
+        let msg = format!("命中禁止依赖边：{from} -> {to}（{reason}）");
+        findings.push(Finding::new("GUDS.DEPENDENCY.FORBIDDEN", src, &key, msg));
     } else if roster.explicit_unauth.contains(&pair) {
-        let m = format!("未授权跨仓依赖边：{from} -> {to} 在白名单中被标记为禁用或未授权");
-        findings.push(Finding::new("GUDS.DEPENDENCY.UNAUTHORIZED", src, &key, m));
+        let msg = format!("未授权跨仓依赖边：{from} -> {to} 在白名单中被标记为禁用或未授权");
+        findings.push(Finding::new("GUDS.DEPENDENCY.UNAUTHORIZED", src, &key, msg));
     } else if let Some(strict) = roster.strict_allowed.as_ref() {
         if !strict.contains(&pair) {
-            let m = format!("未授权跨仓依赖边：{from} -> {to} 不在 allowed_edges 白名单中");
-            findings.push(Finding::new("GUDS.DEPENDENCY.UNAUTHORIZED", src, &key, m));
+            let msg = format!("未授权跨仓依赖边：{from} -> {to} 不在 allowed_edges 白名单中");
+            findings.push(Finding::new("GUDS.DEPENDENCY.UNAUTHORIZED", src, &key, msg));
         }
     } else if (roster.is_type_unification || !roster.type_crates.is_empty())
         && roster.type_crates.contains(to)
         && !roster.type_allowed.contains(&pair)
     {
-        let m = format!("未授权指向 type/* 的跨仓依赖边：{from} -> {to} 未登记于白名单或基线");
-        findings.push(Finding::new("GUDS.DEPENDENCY.UNAUTHORIZED", src, &key, m));
+        let msg = format!("未授权指向 type/* 的跨仓依赖边：{from} -> {to} 未登记于白名单或基线");
+        findings.push(Finding::new("GUDS.DEPENDENCY.UNAUTHORIZED", src, &key, msg));
+    }
+}
+
+fn read_auth_flag(entry: &JsonValue) -> AuthFlag {
+    match entry.get("authorized").and_then(JsonValue::as_bool) {
+        Some(true) => AuthFlag::True,
+        Some(false) => AuthFlag::False,
+        None => AuthFlag::Unset,
+    }
+}
+
+fn is_admitted_edge(status: &str, auth: AuthFlag) -> bool {
+    if auth == AuthFlag::False {
+        return false;
+    }
+    match status {
+        "AUTHORIZED"
+        | "EXISTING_AUTHORIZED_CONFIRMED"
+        | "EXISTING_AUTHORIZED_CONFIRMED_D8A"
+        | "EXISTING_RUNTIME_AUTHORIZED_D8A" => true,
+        "ADMITTED" => auth == AuthFlag::True,
+        _ => false,
     }
 }
 
@@ -393,46 +454,63 @@ fn load_edge_roster(doc: &JsonValue, roster_rel: &str) -> EdgeRoster {
     r.is_type_unification = str_field(doc, "policy_version") == Some("type-unification-edges/v1")
         && !r.type_crates.is_empty();
     if r.is_type_unification || !r.type_crates.is_empty() {
-        for &(f, t) in F008_BASELINE {
-            r.type_allowed.insert((f.to_string(), t.to_string()));
-        }
+        r.type_allowed.extend(
+            F008_BASELINE
+                .iter()
+                .map(|&(f, t)| (f.to_string(), t.to_string())),
+        );
     }
     for infra in list("infra_crates") {
-        r.forbidden
-            .extend(r.type_crates.iter().map(|t| (infra.clone(), t.clone())));
-    }
-    for p in arr("forbidden_pairs") {
-        if let (Some(f), Some(t)) = (str_field(p, "from"), str_field(p, "to")) {
-            r.forbidden.insert((norm_repo(f), norm_repo(t)));
+        for ty in &r.type_crates {
+            r.forbidden
+                .insert((infra.clone(), ty.clone()), String::from(FL01_REASON));
         }
     }
-    let has_allowed = doc
+    for p in arr("forbidden_pairs") {
+        if let (Some(f), Some(t)) = (norm_field(p, "from"), norm_field(p, "to")) {
+            let reason = str_field(p, "reason")
+                .or_else(|| str_field(p, "rule"))
+                .unwrap_or("FORBIDDEN");
+            r.forbidden.insert((f, t), reason.to_string());
+        }
+    }
+    let mode = if doc
         .get("allowed_edges")
         .and_then(JsonValue::as_array)
-        .is_some();
-    if has_allowed && !r.is_type_unification {
-        r.strict_allowed = Some(BTreeSet::new());
-    }
+        .is_some()
+    {
+        if !r.is_type_unification {
+            r.strict_allowed = Some(BTreeSet::new());
+        }
+        RosterMode::WithAllowedEdges
+    } else {
+        RosterMode::EdgesOnly
+    };
     for e in arr("allowed_edges") {
-        let (Some(f), Some(t)) = (
-            str_field(e, "from")
-                .map(norm_repo)
-                .filter(|s| !s.is_empty()),
-            str_field(e, "to").map(norm_repo).filter(|s| !s.is_empty()),
-        ) else {
+        let (Some(f), Some(t)) = (norm_field(e, "from"), norm_field(e, "to")) else {
             continue;
         };
-        if e.get("authorized").and_then(JsonValue::as_bool) == Some(false) {
-            r.explicit_unauth.insert((f, t));
-        } else {
+        if read_auth_flag(e) == AuthFlag::True {
             if let Some(strict) = r.strict_allowed.as_mut() {
                 strict.insert((f.clone(), t.clone()));
             }
             r.type_allowed.insert((f.clone(), t.clone()));
             r.roster_edges.push((f, t, roster_rel.to_string()));
+        } else {
+            r.explicit_unauth.insert((f, t));
         }
     }
-    for e in arr("edges") {
+    load_roster_edges(arr("edges"), roster_rel, mode, &mut r);
+    r
+}
+
+fn load_roster_edges<'a>(
+    items: impl Iterator<Item = &'a JsonValue>,
+    roster_rel: &str,
+    mode: RosterMode,
+    r: &mut EdgeRoster,
+) {
+    for e in items {
         let st = str_field(e, "admission_status").unwrap_or("");
         let fr = str_field(e, "from_repo")
             .or_else(|| str_field(e, "from"))
@@ -455,21 +533,34 @@ fn load_edge_roster(doc: &JsonValue, roster_rel: &str) -> EdgeRoster {
             })
             .collect();
         if st == "FORBIDDEN" {
-            r.forbidden.extend(pairs);
-        } else if st.starts_with("PENDING")
-            || st.starts_with("WAIVED")
-            || st.starts_with("DEFERRED")
-            || e.get("authorized").and_then(JsonValue::as_bool) == Some(false)
-        {
-            r.explicit_unauth.extend(pairs);
-        } else if !has_allowed || (str_field(e, "from").is_some() && str_field(e, "to").is_some()) {
-            for (f, t) in pairs {
-                r.type_allowed.insert((f.clone(), t.clone()));
-                r.roster_edges.push((f, t, roster_rel.to_string()));
+            let reason = str_field(e, "reason")
+                .or_else(|| str_field(e, "authorization_basis"))
+                .unwrap_or("FORBIDDEN");
+            for pair in pairs {
+                r.forbidden
+                    .entry(pair)
+                    .or_insert_with(|| reason.to_string());
+            }
+            continue;
+        }
+        let auth = read_auth_flag(e);
+        if is_admitted_edge(st, auth) {
+            if mode == RosterMode::EdgesOnly
+                || (str_field(e, "from").is_some() && str_field(e, "to").is_some())
+            {
+                for (f, t) in pairs {
+                    r.type_allowed.insert((f.clone(), t.clone()));
+                    r.roster_edges.push((f, t, roster_rel.to_string()));
+                }
+            }
+        } else {
+            for pair in pairs {
+                if auth == AuthFlag::False || !r.type_allowed.contains(&pair) {
+                    r.explicit_unauth.insert(pair);
+                }
             }
         }
     }
-    r
 }
 
 fn str_field<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
@@ -477,6 +568,10 @@ fn str_field<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
         .and_then(JsonValue::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn norm_field(val: &JsonValue, key: &str) -> Option<String> {
+    str_field(val, key).map(norm_repo).filter(|s| !s.is_empty())
 }
 
 fn norm_repo(raw: &str) -> String {
@@ -502,7 +597,15 @@ fn rel(root: &Path, target: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use super::{
+        detect_cycles, evaluate_edge, load_edge_roster, parse_cargo_deps, parse_lock_repos,
+    };
+    use crate::cargo_toml::{validate_rel_segments, RelPathKind};
+    use crate::error::ToolError;
+    use crate::json::parse_json;
 
     #[test]
     fn parse_cargo_deps_handles_multiline_quoted_workspace_and_aliases() {
@@ -517,7 +620,7 @@ mod tests {
         assert_eq!(
             parse_cargo_deps(toml),
             vec!["beta", "clickhousex", "delta", "gamma", "serde"],
-            "应提取真实包名并替换本地别名，且忽略多行字符串中的伪段头"
+            "应提取真实包名并替换本地别名"
         );
     }
 
@@ -532,15 +635,65 @@ mod tests {
         ] {
             adj.entry(u.into()).or_default().insert(v.into());
         }
-        let got = detect_cycles(&adj);
-        assert_eq!(got.len(), 2, "应检出 1 条三节点环与 1 条自环");
-        assert!(
-            validate_lock_rel_path("a", "../../../etc").is_err(),
-            "应拒绝越界父目录"
+        assert_eq!(
+            detect_cycles(&adj).len(),
+            2,
+            "应检出 1 条三节点环与 1 条自环"
         );
-        assert!(
-            validate_lock_rel_path("a", "/etc/passwd").is_err(),
-            "应拒绝绝对路径"
-        );
+        for raw in ["../../../etc", "/etc/passwd"] {
+            assert!(
+                validate_rel_segments("a", raw, RelPathKind::LockRepo).is_err(),
+                "应拒绝非法 lock 路径 {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_parse_and_roster_fail_closed_and_preserve_custom_reason() -> Result<(), String> {
+        for raw in [
+            r#"{"repos":[{"name":"ok"},{"path":"no_name"}]}"#,
+            r#"{"repos":[123]}"#,
+        ] {
+            let doc = parse_json(raw)?;
+            if !matches!(
+                parse_lock_repos(&doc, Path::new("crates.lock.json")),
+                Err(ToolError::Parse { .. })
+            ) {
+                return Err(String::from("非法 lock 条目必须返回 ToolError::Parse"));
+            }
+        }
+        let roster_doc = parse_json(concat!(
+            r#"{"type_crates":["decimalx"],"forbidden_pairs":[{"from":"a","to":"b","reason":"CUSTOM-99"}],"#,
+            r#""allowed_edges":[{"from":"ok","to":"decimalx","authorized":true},{"from":"omit","to":"decimalx"}],"#,
+            r#""edges":[{"from_repo":"bad","to_repo":"decimalx","admission_status":"REJECTED"}]}"#,
+        ))?;
+        let roster = load_edge_roster(&roster_doc, "edge-roster.json");
+        let nodes: BTreeSet<String> = ["a", "b", "decimalx", "omit", "bad"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut findings = Vec::new();
+        for (f, t) in [("a", "b"), ("omit", "decimalx"), ("bad", "decimalx")] {
+            evaluate_edge(f, t, "src", &nodes, &roster, &mut findings);
+        }
+        if !findings.iter().any(|f| {
+            f.code == "GUDS.DEPENDENCY.FORBIDDEN"
+                && f.message.contains("CUSTOM-99")
+                && !f.message.contains("FL-01")
+        }) {
+            return Err(String::from(
+                "自定义 forbidden_pairs 必须保留 reason 且不硬编码 FL-01",
+            ));
+        }
+        let unauth = findings
+            .iter()
+            .filter(|f| f.code == "GUDS.DEPENDENCY.UNAUTHORIZED")
+            .count();
+        if unauth != 2 {
+            return Err(format!(
+                "省略 authorized 与未知 admission_status 均须 fail-closed 拦截，实际={unauth}"
+            ));
+        }
+        Ok(())
     }
 }

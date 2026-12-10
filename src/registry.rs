@@ -1,13 +1,11 @@
 //! GUDS 契约注册表校验与发布就绪度预检引擎。
 //!
-//! [INPUT]: 依赖 `crate::error`、`crate::json` 与 `crate::read_json_file`，读取 GUDS 契约目录中的注册表、错误码表与验收矩阵 JSON。
+//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::probe_optional_path` 与 `crate::read_json_file`，读取 GUDS 契约目录中的注册表、错误码表与验收矩阵 JSON。
 //! [OUTPUT]: 导出 `check_registry_and_contracts` 与 `check_release_readiness`，输出结构化发现项列表与确定性汇总 JSON。
 //! [POS]: `guds-validator` 的契约完整性、跨文件引用一致性与发布预检核心引擎。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::error::{Finding, ToolError};
@@ -48,7 +46,9 @@ pub fn check_registry_and_contracts(
 
     for &name in REQUIRED_CONTRACT_FILES {
         let full = contracts_dir.join(name);
-        if is_not_found(&full) {
+        if crate::probe_optional_path(&full)? {
+            parsed.insert(name, crate::read_json_file(&full)?);
+        } else {
             missing_files += 1;
             findings.push(Finding::new(
                 "GUDS.REGISTRY.MISSING_FILE",
@@ -56,8 +56,6 @@ pub fn check_registry_and_contracts(
                 name,
                 format!("缺失必需契约文件：{name}"),
             ));
-        } else {
-            parsed.insert(name, crate::read_json_file(&full)?);
         }
     }
 
@@ -121,10 +119,10 @@ pub fn check_registry_and_contracts(
 
 /// 读取验收矩阵并评估 GUDS 发布就绪度。
 ///
-/// 强制核对全部 30 个必需条目（`AC-001..AC-020` 与 `GATE-L0..GATE-L9`）无缺失、无重复且全部为 `PASS`，
-/// 同时拒绝未知状态值与截断矩阵：
-/// - 满足全部条件时 `summary.readiness` 为 `"READY"`，返回 `status = "PASS"`；
-/// - 否则 `summary.readiness` 为 `"NOT_READY"`：非 `advisory` 模式返回 `status = "NOT_READY"` 并输出违规与 `GUDS.RELEASE.NOT_READY`，`advisory` 模式返回 `status = "PASS"` 供只读观测。
+/// 强制核对全部 30 个必需条目（`AC-001..AC-020` 与 `GATE-L0..GATE-L9`）无缺失、无重复、无多余未知 ID 且全部为 `PASS`，
+/// 同时拒绝未知条目状态、截断矩阵与顶层显式非就绪 `status`：
+/// - 满足全部条件时返回 `status = "READY"`、`summary.readiness = "READY"` 与空 `findings`；
+/// - 否则无论 `advisory` 取值如何，始终诚实返回 `status = "NOT_READY"`、`summary.readiness = "NOT_READY"` 并保留全部 `findings`（退出码 `0`/`1` 由上层依据 `advisory` 决定）。
 ///
 /// # Errors
 ///
@@ -140,49 +138,25 @@ pub fn check_release_readiness(
 
     let mut matrix_findings = Vec::new();
     let stats = validate_acceptance_matrix(&matrix_doc, &matrix_rel, &mut matrix_findings);
+    check_top_level_status(&matrix_doc, &matrix_rel, &mut matrix_findings);
     let items = collect_matrix_items(&matrix_doc);
-
-    let mut counts = StatusCounts::default();
-    for (idx, item) in items.iter().enumerate() {
-        let id = str_field(item, "id").unwrap_or("");
-        let raw_status = item.get("status").and_then(JsonValue::as_str);
-        match raw_status.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
-            Some("PASS") => counts.pass += 1,
-            Some("NOT_RUN") => counts.not_run += 1,
-            Some("FAIL") => counts.fail += 1,
-            Some("BLOCKED") => counts.blocked += 1,
-            other => {
-                counts.other += 1;
-                let loc = if id.is_empty() {
-                    format!("$.items[{idx}].status")
-                } else {
-                    format!("$.items.{id}.status")
-                };
-                let shown = other.unwrap_or("<缺失或非字符串>");
-                matrix_findings.push(Finding::new(
-                    "GUDS.MATRIX.INVALID_STATUS",
-                    &matrix_rel,
-                    loc,
-                    format!("验收矩阵条目状态非法：{shown}（仅允许 PASS/NOT_RUN/FAIL/BLOCKED）"),
-                ));
-            }
-        }
-    }
+    let counts = count_matrix_statuses(&items, &matrix_rel, &mut matrix_findings);
 
     let total = items.len();
     let is_ready = matrix_findings.is_empty()
-        && total >= REQUIRED_MATRIX_COUNT
-        && counts.pass == total
-        && counts.other == 0;
+        && total == REQUIRED_MATRIX_COUNT
+        && counts.pass == REQUIRED_MATRIX_COUNT
+        && counts.other == 0
+        && stats.missing_required == 0
+        && stats.duplicate_ids == 0
+        && stats.unknown_ids == 0;
     let readiness = if is_ready { "READY" } else { "NOT_READY" };
 
     let mut findings = Vec::new();
-    let status = if is_ready || advisory {
-        String::from("PASS")
-    } else {
+    if !is_ready {
         findings.extend(matrix_findings);
         let msg = format!(
-            "发布预检未就绪：共 {total} 项（要求至少 {REQUIRED_MATRIX_COUNT} 项必需条目无缺无重），PASS={}，NOT_RUN={}，FAIL={}，BLOCKED={}，OTHER={}，缺失必需项={}，重复ID={}",
+            "发布预检未就绪：共 {total} 项（要求严格 {REQUIRED_MATRIX_COUNT} 项必需条目无缺无重无未知），PASS={}，NOT_RUN={}，FAIL={}，BLOCKED={}，OTHER={}，缺失必需项={}，重复ID={}，未知ID={}",
             counts.pass,
             counts.not_run,
             counts.fail,
@@ -190,6 +164,7 @@ pub fn check_release_readiness(
             counts.other,
             stats.missing_required,
             stats.duplicate_ids,
+            stats.unknown_ids,
         );
         findings.push(Finding::new(
             "GUDS.RELEASE.NOT_READY",
@@ -197,24 +172,10 @@ pub fn check_release_readiness(
             "$.acceptance-matrix",
             msg,
         ));
-        String::from("NOT_READY")
-    };
+    }
 
-    let mut summary = BTreeMap::new();
-    summary.insert("readiness".into(), JsonValue::Str(readiness.to_string()));
-    summary.insert("advisory".into(), JsonValue::Bool(advisory));
-    let pairs = [
-        ("total_count", total),
-        ("pass_count", counts.pass),
-        ("not_run_count", counts.not_run),
-        ("fail_count", counts.fail),
-        ("blocked_count", counts.blocked),
-        ("other_count", counts.other),
-        ("missing_required_count", stats.missing_required),
-        ("duplicate_id_count", stats.duplicate_ids),
-    ];
-    put_counts(&mut summary, &pairs);
-    Ok((status, findings, JsonValue::Object(summary)))
+    let summary = build_release_summary(readiness, advisory, total, &counts, &stats);
+    Ok((String::from(readiness), findings, summary))
 }
 
 #[derive(Default)]
@@ -230,10 +191,103 @@ struct MatrixValidationStats {
     total_items: usize,
     missing_required: usize,
     duplicate_ids: usize,
+    unknown_ids: usize,
 }
 
-fn is_not_found(path: &Path) -> bool {
-    matches!(fs::symlink_metadata(path), Err(ref err) if err.kind() == ErrorKind::NotFound)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatrixGroup {
+    Any,
+    Ac,
+    Gate,
+}
+
+fn count_matrix_statuses(
+    items: &[(MatrixGroup, &JsonValue)],
+    matrix_rel: &str,
+    findings: &mut Vec<Finding>,
+) -> StatusCounts {
+    let mut counts = StatusCounts::default();
+    for (idx, (_, item)) in items.iter().enumerate() {
+        let id = str_field(item, "id")
+            .or_else(|| str_field(item, "item_id"))
+            .unwrap_or("");
+        let raw_status = item.get("status").and_then(JsonValue::as_str);
+        match raw_status.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+            Some("PASS") => counts.pass += 1,
+            Some("NOT_RUN") => counts.not_run += 1,
+            Some("FAIL") => counts.fail += 1,
+            Some("BLOCKED") => counts.blocked += 1,
+            other => {
+                counts.other += 1;
+                let loc = if id.is_empty() {
+                    format!("$.items[{idx}].status")
+                } else {
+                    format!("$.items.{id}.status")
+                };
+                let shown = other.unwrap_or("<缺失或非字符串>");
+                findings.push(Finding::new(
+                    "GUDS.MATRIX.INVALID_STATUS",
+                    matrix_rel,
+                    loc,
+                    format!("验收矩阵条目状态非法：{shown}（仅允许 PASS/NOT_RUN/FAIL/BLOCKED）"),
+                ));
+            }
+        }
+    }
+    counts
+}
+
+fn check_top_level_status(doc: &JsonValue, file: &str, findings: &mut Vec<Finding>) {
+    let Some(raw) = doc.get("status") else {
+        return;
+    };
+    if matches!(raw, JsonValue::Null) {
+        return;
+    }
+    match raw
+        .as_str()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("READY" | "PASS" | "APPROVED" | "COMPLETE" | "COMPLETED") => {}
+        Some(other) if !other.is_empty() => findings.push(Finding::new(
+            "GUDS.RELEASE.NOT_READY",
+            file,
+            "$.status",
+            format!("验收矩阵顶层状态显式未就绪：{other}（需为 READY/PASS 或省略）"),
+        )),
+        _ => findings.push(Finding::new(
+            "GUDS.MATRIX.INVALID_STATUS",
+            file,
+            "$.status",
+            "验收矩阵顶层 status 必须为非空字符串（或省略）",
+        )),
+    }
+}
+
+fn build_release_summary(
+    readiness: &str,
+    advisory: bool,
+    total: usize,
+    counts: &StatusCounts,
+    stats: &MatrixValidationStats,
+) -> JsonValue {
+    let mut summary = BTreeMap::new();
+    summary.insert("readiness".into(), JsonValue::Str(readiness.to_string()));
+    summary.insert("advisory".into(), JsonValue::Bool(advisory));
+    let pairs = [
+        ("total_count", total),
+        ("pass_count", counts.pass),
+        ("not_run_count", counts.not_run),
+        ("fail_count", counts.fail),
+        ("blocked_count", counts.blocked),
+        ("other_count", counts.other),
+        ("missing_required_count", stats.missing_required),
+        ("duplicate_id_count", stats.duplicate_ids),
+        ("unknown_id_count", stats.unknown_ids),
+    ];
+    put_counts(&mut summary, &pairs);
+    JsonValue::Object(summary)
 }
 
 fn validate_core_table_shapes(
@@ -287,7 +341,7 @@ fn scan_all_error_refs(
     }
     for &opt_name in OPTIONAL_SCAN_FILES {
         let opt = contracts_dir.join(opt_name);
-        if !is_not_found(&opt) {
+        if crate::probe_optional_path(&opt)? {
             let doc = crate::read_json_file(&opt)?;
             scan_error_code_refs(&doc, &rel(root, &opt), "$", reg_codes, findings);
         }
@@ -295,15 +349,45 @@ fn scan_all_error_refs(
     Ok(())
 }
 
-fn collect_matrix_items(doc: &JsonValue) -> Vec<&JsonValue> {
+fn collect_matrix_items(doc: &JsonValue) -> Vec<(MatrixGroup, &JsonValue)> {
     if let Some(arr) = doc.as_array() {
-        return arr.iter().collect();
+        return arr.iter().map(|it| (MatrixGroup::Any, it)).collect();
     }
-    ["items", "acceptance_criteria", "gates"]
+    let groups = [
+        ("items", MatrixGroup::Any),
+        ("entries", MatrixGroup::Any),
+        ("acceptance_criteria", MatrixGroup::Ac),
+        ("gates", MatrixGroup::Gate),
+    ];
+    groups
         .into_iter()
-        .filter_map(|k| doc.get(k).and_then(JsonValue::as_array))
+        .filter_map(|(k, g)| {
+            doc.get(k)
+                .and_then(JsonValue::as_array)
+                .map(|arr| arr.iter().map(move |it| (g, it)))
+        })
         .flatten()
         .collect()
+}
+
+fn is_required_ac_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("AC-") else {
+        return false;
+    };
+    rest.len() == 3
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && matches!(rest.parse::<u32>(), Ok(1..=20))
+}
+
+fn is_required_gate_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("GATE-L") else {
+        return false;
+    };
+    rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_required_matrix_id(id: &str) -> bool {
+    is_required_ac_id(id) || is_required_gate_id(id)
 }
 
 fn validate_acceptance_matrix(
@@ -314,9 +398,10 @@ fn validate_acceptance_matrix(
     let items = collect_matrix_items(doc);
     let mut seen = BTreeSet::new();
     let mut duplicate_ids = 0usize;
+    let mut unknown_ids = 0usize;
 
-    for (idx, item) in items.iter().enumerate() {
-        let Some(id) = str_field(item, "id") else {
+    for (idx, &(group, item)) in items.iter().enumerate() {
+        let Some(id) = str_field(item, "id").or_else(|| str_field(item, "item_id")) else {
             findings.push(Finding::new(
                 "GUDS.MATRIX.MISSING_ID",
                 file,
@@ -325,6 +410,29 @@ fn validate_acceptance_matrix(
             ));
             continue;
         };
+        if is_required_matrix_id(id) {
+            if (group == MatrixGroup::Ac && !is_required_ac_id(id))
+                || (group == MatrixGroup::Gate && !is_required_gate_id(id))
+            {
+                unknown_ids += 1;
+                findings.push(Finding::new(
+                    "GUDS.MATRIX.UNKNOWN_ID",
+                    file,
+                    format!("$.items.{id}"),
+                    format!("验收矩阵条目 ID 归属分组错位：{id}"),
+                ));
+            }
+        } else {
+            unknown_ids += 1;
+            findings.push(Finding::new(
+                "GUDS.MATRIX.UNKNOWN_ID",
+                file,
+                format!("$.items.{id}"),
+                format!(
+                    "验收矩阵包含未知条目 ID：{id}（仅允许 AC-001..AC-020 与 GATE-L0..GATE-L9）"
+                ),
+            ));
+        }
         if !seen.insert(id.to_string()) {
             duplicate_ids += 1;
             findings.push(Finding::new(
@@ -356,6 +464,7 @@ fn validate_acceptance_matrix(
         total_items: items.len(),
         missing_required,
         duplicate_ids,
+        unknown_ids,
     }
 }
 
@@ -601,14 +710,34 @@ mod tests {
     }
 
     #[test]
-    fn truncated_matrix_fails_validation_with_missing_ids() {
+    fn truncated_matrix_fails_validation_with_missing_and_unknown_ids() {
         let doc = parse_json(r#"{"schema_version":1,"items":[{"id":"FAKE-1","status":"PASS"}]}"#);
         assert!(doc.is_ok(), "测试 JSON 应合法");
         if let Ok(val) = doc {
             let mut findings = Vec::new();
             let stats = validate_acceptance_matrix(&val, "acceptance-matrix.json", &mut findings);
             assert_eq!(stats.missing_required, 30, "截断矩阵应检出全部 30 项缺失");
-            assert_eq!(findings.len(), 30, "应为每项缺失条目产出独立 finding");
+            assert_eq!(stats.unknown_ids, 1, "未知条目 FAKE-1 应记入 unknown_ids");
+            assert_eq!(
+                findings.len(),
+                31,
+                "应产出 1 条 UNKNOWN_ID 与 30 条 MISSING_ID"
+            );
+            assert!(
+                findings.iter().any(|f| f.code == "GUDS.MATRIX.UNKNOWN_ID"),
+                "未知条目必须命中 GUDS.MATRIX.UNKNOWN_ID"
+            );
+        }
+
+        let in_progress = parse_json(r#"{"schema_version":1,"status":"IN_PROGRESS"}"#);
+        assert!(in_progress.is_ok(), "顶层状态测试 JSON 应合法");
+        if let Ok(val) = in_progress {
+            let mut findings = Vec::new();
+            check_top_level_status(&val, "acceptance-matrix.json", &mut findings);
+            assert!(
+                findings.iter().any(|f| f.code == "GUDS.RELEASE.NOT_READY"),
+                "顶层显式 IN_PROGRESS 必须命中 GUDS.RELEASE.NOT_READY"
+            );
         }
     }
 }

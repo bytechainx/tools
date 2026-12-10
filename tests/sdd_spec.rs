@@ -379,7 +379,197 @@ fn sdd_reject_4_missing_and_stale_evidence() -> Result<(), String> {
         ],
         1,
     )?;
-    expect_finding(&stale, "GUDS.EVIDENCE.STALE")
+    expect_finding(&stale, "GUDS.EVIDENCE.STALE")?;
+
+    let na_path = ws.write_rel(
+        "na-invalid-sha.json",
+        r#"{"schema":"ci-check-evidence/v1","check_id":"guds-contracts-check","result":"NOT_APPLICABLE","exit_code":0,"approval_ref":"DDR-057","candidate_sha":"not-hex","started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z"}}"#,
+    )?;
+    let na_res = ws.run_json(
+        "validate",
+        &[
+            "--checks",
+            "evidence",
+            "--require-evidence",
+            "--evidence-file",
+            &na_path,
+            "--now",
+            "2026-12-10T00:00:00Z",
+        ],
+        1,
+    )?;
+    expect_finding(&na_res, "GUDS.EVIDENCE.INVALID")
+}
+
+/// 回归 1：根表点分键、`[target.<cfg>]` 点分键与 `[workspace].members` 成员均不得绕过 FL-01 禁止边检测。
+#[test]
+fn sdd_reg_cargo_dotted_keys_and_workspace_members_fl01_blocked() -> Result<(), String> {
+    let ws_root = SpecWorkspace::new("reg-root-dotted")?;
+    ws_root.write_rel(
+        "infra/redisx/Cargo.toml",
+        "dependencies.decimalx = { path = \"../../type/decimalx\" }\n\n[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n",
+    )?;
+    let d1 = ws_root.run_json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
+    expect_finding(&d1, "GUDS.DEPENDENCY.FORBIDDEN")?;
+
+    let ws_target = SpecWorkspace::new("reg-target-dotted")?;
+    ws_target.write_rel(
+        "infra/redisx/Cargo.toml",
+        "[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n\n[target.'cfg(all())']\ndependencies.decimalx = { path = \"../../type/decimalx\" }\n",
+    )?;
+    let d2 = ws_target.run_json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
+    expect_finding(&d2, "GUDS.DEPENDENCY.FORBIDDEN")?;
+
+    let ws_members = SpecWorkspace::new("reg-ws-members")?;
+    ws_members.write_rel(
+        "infra/redisx/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/sub\"]\n",
+    )?;
+    ws_members.write_rel(
+        "infra/redisx/crates/sub/Cargo.toml",
+        "[package]\nname = \"redisx-sub\"\nversion = \"0.1.0\"\n\n[dependencies]\ndecimalx = { path = \"../../../type/decimalx\" }\n",
+    )?;
+    let d3 = ws_members.run_json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
+    expect_finding(&d3, "GUDS.DEPENDENCY.FORBIDDEN")
+}
+
+/// 回归 2：父目录悬空软链必须返回 exit 2（`ToolError::Io`），不得降级为 exit 1。
+#[test]
+fn sdd_reg_dangling_parent_dir_symlink_returns_exit_2() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let ws = SpecWorkspace::new("reg-dangling-parent")?;
+        let dangling_dir = ws.root.join("dangling_dir");
+        std::os::unix::fs::symlink(ws.root.join("nonexistent_target"), &dangling_dir)
+            .map_err(|e| format!("创建悬空目录软链失败: {e}"))?;
+
+        let ev_path = dangling_dir.join("ev.json");
+        let ev_str = ev_path
+            .to_str()
+            .ok_or_else(|| String::from("证据路径非 UTF-8"))?;
+        let ev_err = ws.run_json(
+            "validate",
+            &["--checks", "evidence", "--evidence-file", ev_str],
+            2,
+        )?;
+        if ev_err.get("status").and_then(JsonValue::as_str) != Some("ERROR") {
+            return Err(format!("悬空父目录证据应返回 ERROR，实际={ev_err:?}"));
+        }
+
+        let contracts_dir = ws.root.join(CONTRACTS_REL);
+        fs::remove_dir_all(&contracts_dir).map_err(|e| format!("移除契约目录失败: {e}"))?;
+        std::os::unix::fs::symlink(ws.root.join("ghost_contracts"), &contracts_dir)
+            .map_err(|e| format!("创建悬空契约目录软链失败: {e}"))?;
+        let reg_err = ws.run_json("validate", &["--checks", "registry"], 2)?;
+        if reg_err.get("status").and_then(JsonValue::as_str) != Some("ERROR") {
+            return Err(format!("悬空契约目录应返回 ERROR，实际={reg_err:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// 回归 3：`release-check --advisory` 诚实返回 `status: "NOT_READY"` + 非空 `findings` + exit 0，并拒绝未知 ID 与顶层未就绪状态。
+#[test]
+fn sdd_reg_release_check_advisory_honest_unknown_id_and_top_status() -> Result<(), String> {
+    let ws = SpecWorkspace::new("reg-release-honest")?;
+    ws.write_contract("acceptance-matrix.json", &build_matrix("NOT_RUN"))?;
+    let adv = ws.run_json("release-check", &["--advisory"], 0)?;
+    if adv.get("status").and_then(JsonValue::as_str) != Some("NOT_READY") {
+        return Err(format!(
+            "advisory 必须诚实返回 status=NOT_READY，实际={adv:?}"
+        ));
+    }
+    expect_finding(&adv, "GUDS.RELEASE.NOT_READY")?;
+
+    let with_extra = build_matrix("PASS").replace("]}", r#",{"id":"EXTRA-99","status":"PASS"}]}"#);
+    ws.write_contract("acceptance-matrix.json", &with_extra)?;
+    let extra_doc = ws.run_json("release-check", &[], 1)?;
+    if extra_doc.get("status").and_then(JsonValue::as_str) != Some("NOT_READY") {
+        return Err(format!(
+            "含多余未知 ID 须返回 NOT_READY，实际={extra_doc:?}"
+        ));
+    }
+    expect_finding(&extra_doc, "GUDS.MATRIX.UNKNOWN_ID")?;
+
+    let top_draft = build_matrix("PASS").replace(
+        r#""schema_version":1,"#,
+        r#""schema_version":1,"status":"IN_PROGRESS","#,
+    );
+    ws.write_contract("acceptance-matrix.json", &top_draft)?;
+    let top_doc = ws.run_json("release-check", &[], 1)?;
+    if top_doc.get("status").and_then(JsonValue::as_str) != Some("NOT_READY") {
+        return Err(format!(
+            "顶层 IN_PROGRESS 须返回 NOT_READY，实际={top_doc:?}"
+        ));
+    }
+    expect_finding(&top_doc, "GUDS.RELEASE.NOT_READY")
+}
+
+/// 回归 4：AC-17 捕获 `org/repo#123` 与 GitHub issues/pull URL，并拦截非字符串 `owner_path`/`authority_ref`。
+#[test]
+fn sdd_reg_ownership_ac17_owner_repo_urls_and_non_string_fields() -> Result<(), String> {
+    let ws = SpecWorkspace::new("reg-ac17-hygiene")?;
+    for bad_ref in [
+        "org/repo#123",
+        "https://github.com/org/repo/issues/123",
+        "https://github.com/org/repo/pull/456",
+    ] {
+        let own = build_ownership(&[("Decimal", "decimalx", "type/decimalx")])
+            .replace("docs/decisions/DDR-057.md", bad_ref);
+        ws.write_contract("type-ownership-registry.json", &own)?;
+        let doc = ws.run_json("validate", &["--checks", "ownership"], 1)?;
+        expect_finding(&doc, "GUDS.HYGIENE.ISSUE_REF")?;
+    }
+
+    ws.write_contract(
+        "type-ownership-registry.json",
+        r#"{"schema_version":1,"entries":[{"type_name":"Decimal","owner_crate":"decimalx","owner_path":123,"authority_ref":456}]}"#,
+    )?;
+    let non_str = ws.run_json("validate", &["--checks", "ownership"], 1)?;
+    expect_finding(&non_str, "GUDS.OWNERSHIP.SCHEMA_INVALID")
+}
+
+/// 回归 5：`impact` 数据域子仓强校验 `crates.lock.json` 登记，`macro_data/README.md` fail-closed 且 `affected_checks` 按码点序。
+#[test]
+fn sdd_reg_impact_data_domain_lock_fail_closed_and_codepoint_order() -> Result<(), String> {
+    let ws = SpecWorkspace::new("reg-impact-data-domain")?;
+    ws.write_rel(
+        "crates.lock.json",
+        &build_lock(&[
+            ("binance", "market_data/binance.rs"),
+            ("fred.rs", "macro_data/fred.rs"),
+        ]),
+    )?;
+
+    let ok = ws.run_json(
+        "impact",
+        &["--files", "market_data/binance.rs/src/lib.rs"],
+        0,
+    )?;
+    if summary_field(&ok, "fallback_full").and_then(JsonValue::as_bool) != Some(false) {
+        return Err(format!("已登记数据域子仓不应全量回退: {ok:?}"));
+    }
+    expect_array_contains(&ok, "affected_subrepos", "binance")?;
+    let checks: Vec<&str> = summary_field(&ok, "affected_checks")
+        .and_then(JsonValue::as_array)
+        .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+        .unwrap_or_default();
+    if checks != ["contracts", "dependencies", "evidence"] {
+        return Err(format!("affected_checks 须按码点序输出，实际={checks:?}"));
+    }
+
+    for unknown in [
+        "market_data/unregistered.rs/src/lib.rs",
+        "macro_data/ghost.rs/src/lib.rs",
+        "macro_data/README.md",
+    ] {
+        let fb = ws.run_json("impact", &["--files", unknown], 0)?;
+        if summary_field(&fb, "fallback_full").and_then(JsonValue::as_bool) != Some(true) {
+            return Err(format!("{unknown} 必须触发 fallback_full=true: {fb:?}"));
+        }
+        expect_array_contains(&fb, "unknown_files", unknown)?;
+    }
+    Ok(())
 }
 
 fn build_lock(extra: &[(&str, &str)]) -> String {

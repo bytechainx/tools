@@ -124,16 +124,20 @@ fn run_json(args: &[&str], expected_code: i32) -> Result<JsonValue, String> {
     parse_json(body).map_err(|e| format!("解析 JSON 输出失败: {e}\n原始输出:\n{body}"))
 }
 
-fn expect_error_envelope(doc: &JsonValue, expected_cmd: &str) -> Result<(), String> {
+fn expect_error_envelope(doc: &JsonValue, expected_cmd: Option<&str>) -> Result<(), String> {
     if doc.get("schema_version").and_then(JsonValue::as_i64) != Some(1) {
         return Err(format!("错误信封缺少 schema_version=1: {doc:?}"));
     }
     if doc.get("checker_version").and_then(JsonValue::as_str) != Some(CHECKER_VERSION) {
         return Err(format!("错误信封 checker_version 不匹配: {doc:?}"));
     }
-    if doc.get("command").and_then(JsonValue::as_str) != Some(expected_cmd) {
+    let cmd_ok = match expected_cmd {
+        Some(expected) => doc.get("command").and_then(JsonValue::as_str) == Some(expected),
+        None => matches!(doc.get("command"), Some(JsonValue::Null)),
+    };
+    if !cmd_ok {
         return Err(format!(
-            "错误信封 command 期望 {expected_cmd}，实际={:?}",
+            "错误信封 command 期望 {expected_cmd:?}，实际={:?}",
             doc.get("command")
         ));
     }
@@ -162,7 +166,7 @@ fn write_padded_json(path: &Path, prefix: &str, total_bytes: usize) -> Result<()
     file.write_all(prefix_bytes)
         .map_err(|e| format!("写入 JSON 前缀失败: {e}"))?;
     let mut remaining = total_bytes - prefix_bytes.len();
-    let chunk = [b' '; 64 * 1024];
+    let chunk = vec![b' '; 64 * 1024];
     while remaining > 0 {
         let step = remaining.min(chunk.len());
         file.write_all(&chunk[..step])
@@ -186,7 +190,7 @@ fn aidd_symlink_leaf_evidence_and_parent_dir_boundaries() -> Result<(), String> 
         std::os::unix::fs::symlink(&outside_lock, &lock_path)
             .map_err(|e| format!("创建叶软链失败: {e}"))?;
         let d1 = ws1.run_json("validate", &["--checks", "ownership"], 2)?;
-        expect_error_envelope(&d1, "validate")?;
+        expect_error_envelope(&d1, Some("validate"))?;
 
         // 证据文件软链：--evidence-file 指向仓外合法证据。
         let (ws2, outer2) = BoundaryWorkspace::new("symlink-evidence")?;
@@ -207,7 +211,7 @@ fn aidd_symlink_leaf_evidence_and_parent_dir_boundaries() -> Result<(), String> 
             &["--checks", "evidence", "--evidence-file", link_ev_str],
             2,
         )?;
-        expect_error_envelope(&d2, "validate")?;
+        expect_error_envelope(&d2, Some("validate"))?;
 
         // 父目录软链：contracts 目录整体指向仓外。
         let (ws3, outer3) = BoundaryWorkspace::new("symlink-parent")?;
@@ -218,7 +222,7 @@ fn aidd_symlink_leaf_evidence_and_parent_dir_boundaries() -> Result<(), String> 
         std::os::unix::fs::symlink(&outside_contracts, &real_contracts)
             .map_err(|e| format!("创建父目录软链失败: {e}"))?;
         let d3 = ws3.run_json("validate", &[], 2)?;
-        expect_error_envelope(&d3, "validate")?;
+        expect_error_envelope(&d3, Some("validate"))?;
     }
     Ok(())
 }
@@ -238,7 +242,7 @@ fn aidd_file_size_16mib_limit_boundary() -> Result<(), String> {
 
     write_padded_json(&manifest, valid_prefix, SIXTEEN_MIB + 1)?;
     let rejected = ws.run_json("validate", &["--checks", "registry,contracts"], 2)?;
-    expect_error_envelope(&rejected, "validate")
+    expect_error_envelope(&rejected, Some("validate"))
 }
 
 /// 3. Git 引用注入边界：短横线选项注入、空白/控制字符、多点范围与 reflog 语法全部返回 exit 2。
@@ -260,10 +264,10 @@ fn aidd_git_ref_injection_boundaries_cli_and_engine() -> Result<(), String> {
     ];
     for bad in bad_refs {
         let base_doc = ws.run_json("impact", &["--base", bad], 2)?;
-        expect_error_envelope(&base_doc, "impact")?;
+        expect_error_envelope(&base_doc, Some("impact"))?;
 
         let head_doc = ws.run_json("impact", &["--head", bad], 2)?;
-        expect_error_envelope(&head_doc, "impact")?;
+        expect_error_envelope(&head_doc, Some("impact"))?;
     }
 
     // OS 命令行参数不可含 NUL 字节，直接向引擎校验 NUL 注入拦截。
@@ -330,18 +334,18 @@ fn aidd_exit_code_0_1_2_contract_boundaries() -> Result<(), String> {
         .to_str()
         .ok_or_else(|| String::from("缺失目录路径非 UTF-8"))?;
     let missing_doc = run_json(&["validate", "--root", missing_root_s, "--json"], 2)?;
-    expect_error_envelope(&missing_doc, "validate")?;
+    expect_error_envelope(&missing_doc, Some("validate"))?;
 
-    let arg_cases: [(&str, &[&str]); 5] = [
-        ("cli", &["--json"]),
-        ("bogus", &["bogus", "--json"]),
-        ("validate", &["validate", "--root", "", "--json"]),
+    let arg_cases: [(Option<&str>, &[&str]); 5] = [
+        (None, &["--json"]),
+        (Some("bogus"), &["bogus", "--json"]),
+        (Some("validate"), &["validate", "--root", "", "--json"]),
         (
-            "validate",
+            Some("validate"),
             &["validate", "--root", root, "--checks", "", "--json"],
         ),
         (
-            "validate",
+            Some("validate"),
             &["validate", "--root", root, "--json", "--json"],
         ),
     ];
@@ -355,11 +359,11 @@ fn aidd_exit_code_0_1_2_contract_boundaries() -> Result<(), String> {
         r#"{"schema_version":1,"schema_version":1,"repos":[]}"#,
     )?;
     let dup_key = ws.run_json("validate", &["--checks", "ownership"], 2)?;
-    expect_error_envelope(&dup_key, "validate")?;
+    expect_error_envelope(&dup_key, Some("validate"))?;
 
     ws.write_rel("crates.lock.json", "{broken_json")?;
     let bad_json = ws.run_json("validate", &["--checks", "ownership"], 2)?;
-    expect_error_envelope(&bad_json, "validate")
+    expect_error_envelope(&bad_json, Some("validate"))
 }
 
 fn build_matrix(tail_status: &str) -> String {

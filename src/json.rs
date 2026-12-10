@@ -13,6 +13,7 @@ const MAX_DEPTH: usize = 128;
 
 /// JSON 通用值树，对象采用 `BTreeMap` 保证键顺序确定。
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum JsonValue {
     /// JSON `null` 值。
     Null,
@@ -445,14 +446,14 @@ fn write_json(val: &JsonValue, out: &mut String, indent: Option<usize>) {
         JsonValue::Array(items) => {
             write_seq(out, '[', ']', indent, items.iter(), |buf, item, next| {
                 write_json(item, buf, next);
-            })
+            });
         }
         JsonValue::Object(map) => {
             write_seq(out, '{', '}', indent, map.iter(), |buf, (k, v), next| {
                 write_escaped_str(k, buf);
                 buf.push_str(if next.is_some() { ": " } else { ":" });
                 write_json(v, buf, next);
-            })
+            });
         }
     }
 }
@@ -547,7 +548,7 @@ mod tests {
         assert!(parse_json(r#"{"a":1,"a":2}"#).is_err());
         assert!(parse_json(r#"{"a":1,"a":invalid_value}"#).is_err());
         assert!(parse_json(r#"{"a":1} extra"#).is_err());
-        assert!(parse_json(r#"[1,2,]"#).is_err());
+        assert!(parse_json("[1,2,]").is_err(), "尾随逗号须被拒绝");
         assert!(parse_json(r#"{"a":01}"#).is_err());
         assert!(parse_json(r#"{"a":"\uD83D"}"#).is_err());
         assert!(parse_json(r#"{"a":"\uDE00"}"#).is_err());
