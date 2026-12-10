@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座与 `guds_validator::json::JsonValue`
-// [OUTPUT]: 提供覆盖 Iter 4/Iter 5 对齐回归与三重复验收矩阵 ID 去重回归的 SDD 跨语言一致性测试套件
-// [POS]: `tests/` 下从 `tests/sdd_spec.rs` 拆出的 SDD 对齐回归集成测试套件，锁定 Cargo/release-check/evidence/impact 边角语义
+// [OUTPUT]: 提供覆盖 Cargo 清单、release-check 契约、evidence 校验、impact 影响分析边角语义与三重复验收矩阵 ID 去重的 SDD 跨语言一致性测试套件
+// [POS]: `tests/` 下的 SDD 跨语言对齐与去重回归集成测试套件，与 `tests/sdd_spec.rs` 互补锁定核心契约边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! GUDS 校验器 SDD 跨语言对齐与重复 ID 去重回归集成测试。

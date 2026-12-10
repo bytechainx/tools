@@ -1,5 +1,5 @@
-// [INPUT]: 依赖标准库 std::collections、std::path 与同 crate 子模块 cargo_toml、cargo_workspace、deps、error、evidence、fs_safe、impact、impact_git、impact_graph、json、ownership、registry、release、time_parse、toml_cursor
-// [OUTPUT]: 重导出安全限长文件读取 read_utf8_no_symlink / read_contained_utf8_no_symlink / read_json_file / probe_optional_path，导出常量 MAX_FILE_BYTES / ALL_VALIDATE_CHECKS、选项结构体及 run_validate / run_impact / run_release_check 顶层校验入口
+// [INPUT]: 依赖标准库 std::collections、std::path 与同 crate 子模块 cargo_toml、cargo_workspace、deps、deps_cargo、error、evidence、fs_safe、impact、impact_git、impact_graph、json、ownership、registry、release、time_parse、toml_cursor、toml_schema
+// [OUTPUT]: 重导出安全限长文件读取 read_utf8_no_symlink / read_contained_utf8_no_symlink / read_json_file / probe_optional_path，导出常量 SCHEMA_VERSION / CHECKER_VERSION / MAX_FILE_BYTES / ALL_VALIDATE_CHECKS、选项结构体及 run_validate / run_impact / run_release_check 顶层校验入口
 // [POS]: guds-validator 的库根与编排门面，解析默认路径、调度各校验子模块、汇总去重发现项并生成与 JS 同构的确定性 ValidationReport
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -19,6 +19,7 @@
 pub(crate) mod cargo_toml;
 mod cargo_workspace;
 pub mod deps;
+mod deps_cargo;
 pub mod error;
 pub mod evidence;
 mod fs_safe;
@@ -31,6 +32,7 @@ pub mod registry;
 mod release;
 mod time_parse;
 pub(crate) mod toml_cursor;
+mod toml_schema;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
