@@ -1,7 +1,7 @@
-//! [INPUT]: 依赖 `guds-validator` 独立二进制（`CARGO_BIN_EXE_guds-validator`）、`guds_validator::json::{parse_json, JsonValue}`、`guds_validator::CHECKER_VERSION` 与 `std` 进程/文件系统
-//! [OUTPUT]: 提供跨集成测试共享的 `TempWorkspace`、`run_cli`、`run_json`、`write_base_contracts`、`expect_release_contract`、夹具构造器与 JSON 断言基座
-//! [POS]: `tests/common/` 下的唯一共享测试基座，仅容纳全部集成测试共同调用的最小核心辅助设施（零豁免属性与零 `dead_code`）
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+// [INPUT]: 依赖 `guds-validator` 独立二进制（`CARGO_BIN_EXE_guds-validator`）、`guds_validator::json::{parse_json, JsonValue}`、`guds_validator::CHECKER_VERSION` 与 `std` 进程/文件系统
+// [OUTPUT]: 提供跨集成测试共享的 `TempWorkspace`、`run_cli`、`run_json`、`write_base_contracts`、`expect_release_contract`、夹具构造器与 JSON 断言基座
+// [POS]: `tests/common/` 下的唯一共享测试基座，仅容纳全部集成测试共同调用的最小核心辅助设施（零豁免属性与零 `dead_code`）
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::fs;
 use std::path::{Path, PathBuf};

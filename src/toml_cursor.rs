@@ -1,17 +1,230 @@
-// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::{insert_dotted, TVal}` 与 `crate::error::ToolError`。
-// [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`Cursor` 及返回 `Result<_, ToolError>` 的纯迭代 TOML 词法与值解析方法。
-// [POS]: `guds-validator` 的 TOML 词法底层，仅由 `crate::cargo_toml` 消费，强制 64 层嵌套上限与 UTF-8 转义边界 fail-closed 安全。
+// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::TVal` 与 `crate::error::ToolError`。
+// [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`HeaderKind`、`TomlSchema`、`Cursor` 及返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析与标准表/键唯一性校验方法。
+// [POS]: `guds-validator` 的 TOML 词法与结构唯一性校验底层，仅由 `crate::cargo_toml` 消费，强制 64 层嵌套上限、标准表重复键/重开拦截与 UTF-8 转义边界 fail-closed 安全。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! Cargo.toml 词法游标与字符串转义解码子模块。
 
 use std::collections::BTreeMap;
 
-use crate::cargo_toml::{insert_dotted, TVal};
+use crate::cargo_toml::TVal;
 use crate::error::ToolError;
 
 /// TOML 数组与内联表允许的最大嵌套深度（超限即 fail-closed 返回解析错误）。
 pub(crate) const MAX_NESTING_DEPTH: usize = 64;
+
+/// TOML 表头类别（区分标准 `[table]` 与表数组 `[[array]]`）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderKind {
+    Table,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableState {
+    Implicit,
+    Dotted,
+    Explicit,
+}
+
+enum Slot {
+    Scalar,
+    Table {
+        state: TableState,
+        children: BTreeMap<String, usize>,
+    },
+    Array(Vec<usize>),
+}
+
+/// 纯迭代 arena 形式的 TOML 1.0 表与键唯一性追踪器。
+pub(crate) struct TomlSchema {
+    slots: Vec<Slot>,
+    current: usize,
+}
+
+impl TomlSchema {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: vec![Slot::Table {
+                state: TableState::Explicit,
+                children: BTreeMap::new(),
+            }],
+            current: 0,
+        }
+    }
+
+    fn alloc(&mut self, slot: Slot) -> usize {
+        let idx = self.slots.len();
+        self.slots.push(slot);
+        idx
+    }
+
+    fn get_child(&self, node: usize, key: &str) -> Option<usize> {
+        match self.slots.get(node) {
+            Some(Slot::Table { children, .. }) => children.get(key).copied(),
+            _ => None,
+        }
+    }
+
+    fn attach_child(&mut self, node: usize, key: String, child: usize) -> Result<(), ToolError> {
+        match self.slots.get_mut(node) {
+            Some(Slot::Table { children, .. }) => {
+                children.insert(key, child);
+                Ok(())
+            }
+            _ => Err(toml_parse_err("Cargo.toml 内部表槽位状态异常")),
+        }
+    }
+
+    /// 校验并切换至 `[table]` 或 `[[array]]` 表头对应的活动表槽位。
+    pub(crate) fn open_table(
+        &mut self,
+        keys: &[String],
+        kind: HeaderKind,
+    ) -> Result<(), ToolError> {
+        let Some((last, prefix)) = keys.split_last() else {
+            return Err(toml_parse_err("Cargo.toml 表头不能为空"));
+        };
+        let mut node = 0usize;
+        for seg in prefix {
+            if let Some(child) = self.get_child(node, seg) {
+                node = match self.slots.get(child) {
+                    Some(Slot::Table { .. }) => child,
+                    Some(Slot::Array(items)) => items
+                        .last()
+                        .copied()
+                        .ok_or_else(|| toml_parse_err("Cargo.toml 表数组状态异常"))?,
+                    _ => {
+                        return Err(toml_parse_err(format!(
+                            "Cargo.toml 表头与已有标量或内联表冲突：{}",
+                            keys.join(".")
+                        )));
+                    }
+                };
+            } else {
+                let fresh = self.alloc(Slot::Table {
+                    state: TableState::Implicit,
+                    children: BTreeMap::new(),
+                });
+                self.attach_child(node, seg.clone(), fresh)?;
+                node = fresh;
+            }
+        }
+        match kind {
+            HeaderKind::Table => self.open_std_table(node, last, keys),
+            HeaderKind::Array => self.open_array_table(node, last, keys),
+        }
+    }
+
+    fn open_std_table(
+        &mut self,
+        parent: usize,
+        last: &str,
+        full: &[String],
+    ) -> Result<(), ToolError> {
+        if let Some(child) = self.get_child(parent, last) {
+            match self.slots.get_mut(child) {
+                Some(Slot::Table { state, .. }) if *state == TableState::Implicit => {
+                    *state = TableState::Explicit;
+                    self.current = child;
+                    Ok(())
+                }
+                Some(Slot::Table { .. }) => Err(toml_parse_err(format!(
+                    "Cargo.toml 重复声明标准表段：{}",
+                    full.join(".")
+                ))),
+                _ => Err(toml_parse_err(format!(
+                    "Cargo.toml 标准表段与已有键或表数组冲突：{}",
+                    full.join(".")
+                ))),
+            }
+        } else {
+            let fresh = self.alloc(Slot::Table {
+                state: TableState::Explicit,
+                children: BTreeMap::new(),
+            });
+            self.attach_child(parent, last.to_string(), fresh)?;
+            self.current = fresh;
+            Ok(())
+        }
+    }
+
+    fn open_array_table(
+        &mut self,
+        parent: usize,
+        last: &str,
+        full: &[String],
+    ) -> Result<(), ToolError> {
+        if let Some(child) = self.get_child(parent, last) {
+            if matches!(self.slots.get(child), Some(Slot::Array(_))) {
+                let elem = self.alloc(Slot::Table {
+                    state: TableState::Explicit,
+                    children: BTreeMap::new(),
+                });
+                if let Some(Slot::Array(items)) = self.slots.get_mut(child) {
+                    items.push(elem);
+                }
+                self.current = elem;
+                Ok(())
+            } else {
+                Err(toml_parse_err(format!(
+                    "Cargo.toml 表数组与已有表段或键冲突：{}",
+                    full.join(".")
+                )))
+            }
+        } else {
+            let elem = self.alloc(Slot::Table {
+                state: TableState::Explicit,
+                children: BTreeMap::new(),
+            });
+            let arr = self.alloc(Slot::Array(vec![elem]));
+            self.attach_child(parent, last.to_string(), arr)?;
+            self.current = elem;
+            Ok(())
+        }
+    }
+
+    /// 在当前活动表槽位登记键路径（支持点号键），拦截同表重复键及标量/子表冲突。
+    pub(crate) fn insert_key(&mut self, keys: &[String]) -> Result<(), ToolError> {
+        let Some((last, prefix)) = keys.split_last() else {
+            return Err(toml_parse_err("Cargo.toml 键路径不能为空"));
+        };
+        let mut node = self.current;
+        for seg in prefix {
+            if let Some(child) = self.get_child(node, seg) {
+                match self.slots.get_mut(child) {
+                    Some(Slot::Table { state, .. })
+                        if matches!(*state, TableState::Dotted | TableState::Implicit) =>
+                    {
+                        *state = TableState::Dotted;
+                        node = child;
+                    }
+                    _ => {
+                        return Err(toml_parse_err(format!(
+                            "Cargo.toml 存在重复键或标量与子表冲突：{}",
+                            keys.join(".")
+                        )));
+                    }
+                }
+            } else {
+                let fresh = self.alloc(Slot::Table {
+                    state: TableState::Dotted,
+                    children: BTreeMap::new(),
+                });
+                self.attach_child(node, seg.clone(), fresh)?;
+                node = fresh;
+            }
+        }
+        if self.get_child(node, last).is_some() {
+            return Err(toml_parse_err(format!(
+                "Cargo.toml 存在重复键：{}",
+                keys.join(".")
+            )));
+        }
+        let leaf = self.alloc(Slot::Scalar);
+        self.attach_child(node, last.clone(), leaf)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StrKind {
@@ -141,6 +354,11 @@ impl<'a> Cursor<'a> {
                 }
                 break;
             };
+            if out.len() >= MAX_NESTING_DEPTH {
+                return Err(toml_parse_err(format!(
+                    "Cargo.toml 键路径段数超过上限 {MAX_NESTING_DEPTH}"
+                )));
+            }
             out.push(key);
             self.skip_hws();
             if !self.eat(b'.') {
@@ -428,5 +646,107 @@ impl<'a> Cursor<'a> {
         Err(toml_parse_err(format!(
             "Cargo.toml 字符串包含非法转义序列：\\{bad}"
         )))
+    }
+}
+
+fn insert_dotted(
+    mut map: &mut BTreeMap<String, TVal>,
+    keys: &[String],
+    val: TVal,
+) -> Result<(), ToolError> {
+    let Some((last, prefix)) = keys.split_last() else {
+        return Ok(());
+    };
+    for seg in prefix {
+        let entry = map
+            .entry(seg.clone())
+            .or_insert_with(|| TVal::Tbl(BTreeMap::new()));
+        let TVal::Tbl(next) = entry else {
+            return Err(toml_parse_err(format!(
+                "Cargo.toml 存在重复键或标量与子表冲突：{}",
+                keys.join(".")
+            )));
+        };
+        map = next;
+    }
+    if map.contains_key(last) {
+        return Err(toml_parse_err(format!(
+            "Cargo.toml 存在重复键：{}",
+            keys.join(".")
+        )));
+    }
+    map.insert(last.clone(), val);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::insert_dotted;
+    use crate::cargo_toml::{parse_cargo_manifest, TVal};
+    use crate::error::ToolError;
+
+    #[test]
+    fn rejects_table_header_reopen_dotted_conflicts_and_inline_dups() -> Result<(), String> {
+        let cases = [
+            (
+                "引号与裸键重复",
+                "[dependencies]\n\"decimalx\" = \"0.1\"\ndecimalx = \"0.2\"\n",
+            ),
+            (
+                "点号子表与标量冲突",
+                "[dependencies]\na.b = \"1\"\na = \"2\"\n",
+            ),
+            (
+                "重复重开表头覆盖键",
+                "[dependencies]\nx = \"0.1\"\n[dependencies]\nx = \"0.2\"\n",
+            ),
+            (
+                "点号建表后再开标准表",
+                "workspace.members = [\"a\"]\n[workspace]\nexclude = [\"b\"]\n",
+            ),
+            ("标准子表后点号扩展", "[a.b]\nx = \"1\"\n[a]\nb.y = \"2\"\n"),
+            (
+                "内联表后子表扩展",
+                "[dependencies]\nx = { version = \"0.1\" }\n[dependencies.x]\npath = \"../x\"\n",
+            ),
+            (
+                "表数组单元素内重复键",
+                "[[bin]]\nname = \"a\"\nname = \"b\"\n",
+            ),
+            (
+                "内联表点号冲突",
+                "[dependencies]\nx = { a = \"1\", a.b = \"2\" }\n",
+            ),
+        ];
+        for (label, src) in cases {
+            if !matches!(parse_cargo_manifest(src), Err(ToolError::Parse { .. })) {
+                return Err(format!("{label} 必须返回 Err(ToolError::Parse)"));
+            }
+        }
+        let legal = concat!(
+            "[dependencies.foo]\nversion = \"0.1\"\n",
+            "[dependencies]\nbar = \"0.2\"\n",
+            "[[bin]]\nname = \"one\"\n[[bin]]\nname = \"two\"\n",
+        );
+        parse_cargo_manifest(legal).map_err(|e| format!("合法隐式父表或表数组应通过：{e}"))?;
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let mut tbl = BTreeMap::new();
+        let put = |m: &mut BTreeMap<String, TVal>, ks: &[&str], v: &str| {
+            insert_dotted(m, &sv(ks), TVal::Str(v.into()))
+        };
+        put(&mut tbl, &["foo", "path"], "../a").map_err(|e| e.to_string())?;
+        put(&mut tbl, &["foo", "version"], "0.1").map_err(|e| e.to_string())?;
+        for dup in [
+            put(&mut tbl, &["foo", "path"], "../b"),
+            put(&mut tbl, &["foo"], "1"),
+            put(&mut tbl, &["foo", "path", "x"], "1"),
+        ] {
+            if !matches!(dup, Err(ToolError::Parse { .. })) {
+                return Err(String::from("insert_dotted 必须拒绝重复键与标量/子表冲突"));
+            }
+        }
+        Ok(())
     }
 }

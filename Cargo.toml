@@ -2,7 +2,7 @@
 name = "guds-validator"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.71"
+rust-version = "1.74"
 license = "MIT OR Apache-2.0"
 description = "GUDS v1.0.0 独立离线 Rust 治理校验器与影响分析 CLI"
 repository = "https://github.com/ZoneCNH/guds-validator"
@@ -26,7 +26,7 @@ include = [
 [dependencies]
 
 # 组织 P0 Rust/Clippy 基线（对齐 governance/rust-baseline/lints.toml 与 clippy.toml）。
-# 为兼容 rust-version = "1.71"（[lints] 节自 Rust 1.74 起稳定），核心 P0 deny 属性同步声明于 src/lib.rs 与 src/main.rs。
+# rust-version = "1.74" 起 [lints] 节原生生效；同时在 src/lib.rs 与 src/main.rs 顶部保留核心 P0 deny 属性双保险。
 [lints.rust]
 unsafe_code = "forbid"
 private_interfaces = "deny"

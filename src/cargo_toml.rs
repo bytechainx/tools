@@ -1,4 +1,4 @@
-// [INPUT]: 接收 Cargo.toml UTF-8 原文与工作区路径，依赖 crate::error::ToolError 与 crate::toml_cursor
+// [INPUT]: 接收 Cargo.toml UTF-8 原文与工作区路径，依赖 crate::error::ToolError 与 crate::toml_cursor（含 HeaderKind/TomlSchema）
 // [OUTPUT]: 导出 CargoManifest（含 workspace_exclude）、CargoDep、RelPathKind、parse_cargo_manifest、validate_rel_segments、resolve_cargo_rel_no_symlink 与带排除及扇出上限的 expand_workspace_members
 // [POS]: guds-validator 的 TOML 依赖解析与工作区成员防越界/防软链/防通配符 DoS 展开子模块，仅由 crate::deps 消费
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path};
 
 use crate::error::ToolError;
-use crate::toml_cursor::{toml_parse_err, Cursor};
+use crate::toml_cursor::{toml_parse_err, Cursor, HeaderKind, TomlSchema};
 
 /// 单个工作区通配展开允许的最大成员目录数量（防通配符扇出 DoS）。
 const MAX_WORKSPACE_MEMBERS: usize = 256;
@@ -208,7 +208,7 @@ pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolE
         p: 0,
     };
     let (mut sec, mut sub_dep, mut seq) = (Sec::Root, None, 0usize);
-    let mut state = ParseState::default();
+    let (mut state, mut schema) = (ParseState::default(), TomlSchema::new());
     while c.p < c.b.len() {
         c.skip_ws();
         if c.p >= c.b.len() {
@@ -216,14 +216,20 @@ pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolE
         }
         if c.peek() == Some(b'[') {
             seq += 1;
-            (sec, sub_dep) = parse_header(&mut c)?;
-            if let (Sec::Sub(kind), Some(alias)) = (
+            let (keys, kind) = parse_header(&mut c)?;
+            schema.open_table(&keys, kind)?;
+            (sec, sub_dep) = if kind == HeaderKind::Array {
+                (Sec::Other, None)
+            } else {
+                classify_header(&keys)
+            };
+            if let (Sec::Sub(dep_kind), Some(alias)) = (
                 sec,
                 sub_dep.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             ) {
                 state
                     .recs
-                    .entry((kind, seq, String::new(), alias.to_string()))
+                    .entry((dep_kind, seq, String::new(), alias.to_string()))
                     .or_default();
             }
             continue;
@@ -233,6 +239,7 @@ pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolE
         if keys.is_empty() || !c.eat(b'=') {
             return Err(toml_parse_err("Cargo.toml 存在非法语句，缺少键名或 '='"));
         }
+        schema.insert_key(&keys)?;
         c.skip_hws();
         let val = c.read_val()?;
         c.expect_line_end()?;
@@ -271,42 +278,17 @@ fn apply_dep_val(rec: &mut RawDep, sub: &[String], val: TVal) {
     }
 }
 
-pub(crate) fn insert_dotted(
-    mut map: &mut BTreeMap<String, TVal>,
-    keys: &[String],
-    val: TVal,
-) -> Result<(), ToolError> {
-    let Some((last, prefix)) = keys.split_last() else {
-        return Ok(());
+fn parse_header(c: &mut Cursor<'_>) -> Result<(Vec<String>, HeaderKind), ToolError> {
+    let kind = if c.starts("[[") {
+        HeaderKind::Array
+    } else {
+        HeaderKind::Table
     };
-    for seg in prefix {
-        let entry = map
-            .entry(seg.clone())
-            .or_insert_with(|| TVal::Tbl(BTreeMap::new()));
-        let TVal::Tbl(next) = entry else {
-            return Err(toml_parse_err(format!(
-                "Cargo.toml 存在重复键或标量与子表冲突：{}",
-                keys.join(".")
-            )));
-        };
-        map = next;
-    }
-    if map.contains_key(last) {
-        return Err(toml_parse_err(format!(
-            "Cargo.toml 存在重复键：{}",
-            keys.join(".")
-        )));
-    }
-    map.insert(last.clone(), val);
-    Ok(())
-}
-
-fn parse_header(c: &mut Cursor<'_>) -> Result<(Sec, Option<String>), ToolError> {
-    let arr = c.starts("[[");
-    c.p = c.p.saturating_add(if arr { 2 } else { 1 }).min(c.b.len());
+    let step = if kind == HeaderKind::Array { 2 } else { 1 };
+    c.p = c.p.saturating_add(step).min(c.b.len());
     let keys = c.read_keys()?;
     c.skip_hws();
-    let closed = if arr {
+    let closed = if kind == HeaderKind::Array {
         c.eat(b']') && c.eat(b']')
     } else {
         c.eat(b']')
@@ -318,10 +300,7 @@ fn parse_header(c: &mut Cursor<'_>) -> Result<(Sec, Option<String>), ToolError> 
     if keys.is_empty() {
         return Err(toml_parse_err("Cargo.toml 表头不能为空"));
     }
-    if arr {
-        return Ok((Sec::Other, None));
-    }
-    Ok(classify_header(&keys))
+    Ok((keys, kind))
 }
 
 fn classify_header(keys: &[String]) -> (Sec, Option<String>) {
@@ -629,13 +608,13 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        expand_workspace_members, insert_dotted, parse_cargo_manifest, validate_rel_segments,
-        wildcard_match, RelPathKind, TVal,
+        expand_workspace_members, parse_cargo_manifest, validate_rel_segments, wildcard_match,
+        RelPathKind,
     };
     use crate::error::ToolError;
 
@@ -643,31 +622,40 @@ mod tests {
 
     #[test]
     fn parses_root_target_workspace_dotted_keys_members_and_exclude() -> Result<(), String> {
-        let toml = concat!(
+        let root_toml = concat!(
             "dependencies.decimalx = { path = \"../../type/decimalx\" }\n",
             "dev-dependencies.temporal = \"0.1\"\n",
             "build-dependencies.kernel.path = \"../../type/kernel\"\n",
             "target.'cfg(all())'.dependencies.domainx = { path = \"../../type/domainx\" }\n",
             "workspace.dependencies.ws_alias = { package = \"redisx\", version = \"0.2\" }\n",
             "workspace.members = [\n  \"crates/sub-\\u0061\",\n  # 注释\n  'crates/*',\n]\n",
-            "workspace.exclude = [\"crates/ignored\"]\n",
-            "[package]\nname = \"demo\"\n",
-            "[target.'cfg(unix)']\ndependencies.clickhousex = \"0.2\"\n",
-            "dev-dependencies.kafkax = { path = \"../kafkax\" }\nbuild-dependencies.natsx = \"0.2\"\n",
+            "workspace.exclude = [\"crates/ignored\"]\n[package]\nname = \"demo\"\n",
+        );
+        let tbl_toml = concat!(
+            "[dependencies.temporal]\npath = \"../temporal\"\n",
+            "[dependencies]\nclickhousex = \"0.2\"\n",
+            "[target.'cfg(unix)']\ndev-dependencies.kafkax = { path = \"../kafkax\" }\n",
+            "build-dependencies.natsx = \"0.2\"\n",
             "[workspace]\nmembers = [\"extra/mod\"]\nexclude = [\"crates/bench-*\"]\n",
             "dependencies.postgresx = { path = \"../../infra/postgresx\" }\n",
+            "[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n",
         );
-        let m = parse_cargo_manifest(toml).map_err(|e| e.to_string())?;
-        if m.pkg_name.as_deref() != Some("demo") {
-            return Err(format!("应解析 [package].name，实际={:?}", m.pkg_name));
+        let m1 = parse_cargo_manifest(root_toml).map_err(|e| e.to_string())?;
+        let m2 = parse_cargo_manifest(tbl_toml).map_err(|e| e.to_string())?;
+        if m1.pkg_name.as_deref() != Some("demo")
+            || m1.workspace_members != vec!["crates/sub-a", "crates/*"]
+            || m1.workspace_exclude != vec!["crates/ignored"]
+            || m2.workspace_members != vec!["extra/mod"]
+            || m2.workspace_exclude != vec!["crates/bench-*"]
+        {
+            return Err(String::from("基础包名或 workspace 列表解析不符"));
         }
-        if m.workspace_members != vec!["crates/sub-a", "crates/*", "extra/mod"] {
-            return Err(format!("members 不符：{:?}", m.workspace_members));
-        }
-        if m.workspace_exclude != vec!["crates/ignored", "crates/bench-*"] {
-            return Err(format!("exclude 不符：{:?}", m.workspace_exclude));
-        }
-        let pkgs: BTreeSet<&str> = m.deps.iter().map(|d| d.pkg.as_str()).collect();
+        let pkgs: BTreeSet<&str> = m1
+            .deps
+            .iter()
+            .chain(&m2.deps)
+            .map(|d| d.pkg.as_str())
+            .collect();
         let expected = [
             "decimalx",
             "temporal",
@@ -684,24 +672,37 @@ mod tests {
         }
         if validate_rel_segments("a", "../escape", RelPathKind::WorkspaceMember).is_ok()
             || validate_rel_segments("a", "/etc", RelPathKind::WorkspaceMember).is_ok()
+            || !wildcard_match("crates-*", "crates-core")
+            || wildcard_match("crates-*", "other")
         {
-            return Err(String::from("应拒绝 '..' 与绝对路径"));
-        }
-        if !wildcard_match("crates-*", "crates-core") || wildcard_match("crates-*", "other") {
-            return Err(String::from("通配匹配应生效"));
+            return Err(String::from("路径校验或通配匹配异常"));
         }
         Ok(())
     }
 
     #[test]
-    fn rejects_deep_nesting_bad_utf8_escape_and_unclosed_multiline() -> Result<(), String> {
+    fn rejects_malformed_toml_and_duplicate_table_keys_or_headers() -> Result<(), String> {
         let deep = format!("a = {}{}", "[".repeat(100), "]".repeat(100));
         let cases = [
             ("100层嵌套数组", deep.as_str()),
-            ("非法多字节UTF-8转义", "[package]\nname = \"\\中abc\"\n"),
-            ("未闭合多行基本串", "[package]\ndesc = \"\"\"\n未闭合内容\n"),
-            ("未闭合多行字面量串", "[package]\ndesc = '''\n未闭合内容\n"),
+            ("非法多字节转义", "[package]\nname = \"\\中abc\"\n"),
+            ("未闭合多行基本串", "[package]\ndesc = \"\"\"\n未闭合\n"),
+            ("未闭合多行字面量", "[package]\ndesc = '''\n未闭合\n"),
             ("未闭合单行串", "[package]\nname = \"abc\n"),
+            (
+                "同表重复覆盖",
+                "[dependencies]\nx = { path = \"../a\" }\nx = \"1\"\n",
+            ),
+            ("同表点号重复", "[dependencies]\na.b = \"1\"\na.b = \"2\"\n"),
+            ("标量点号冲突", "[dependencies]\na = \"1\"\na.b = \"2\"\n"),
+            (
+                "重复标准表头",
+                "[dependencies]\nx = \"1\"\n[dependencies]\ny = \"2\"\n",
+            ),
+            (
+                "内联表重复键",
+                "[dependencies]\nx = { path = \"a\", path = \"b\" }\n",
+            ),
         ];
         for (label, src) in cases {
             if !matches!(parse_cargo_manifest(src), Err(ToolError::Parse { .. })) {
@@ -738,21 +739,6 @@ mod tests {
             return Err(format!(
                 "成员展开或排除异常：{kept:?} / {foo_hit:?} / {lit_ex:?}"
             ));
-        }
-        let mut tbl = BTreeMap::new();
-        let put = |m: &mut BTreeMap<String, TVal>, ks: &[&str], v: &str| {
-            insert_dotted(m, &sv(ks), TVal::Str(v.into()))
-        };
-        put(&mut tbl, &["foo", "path"], "../a").map_err(|e| e.to_string())?;
-        put(&mut tbl, &["foo", "version"], "0.1").map_err(|e| e.to_string())?;
-        for dup in [
-            put(&mut tbl, &["foo", "path"], "../b"),
-            put(&mut tbl, &["foo"], "1"),
-            put(&mut tbl, &["foo", "path", "x"], "1"),
-        ] {
-            if !matches!(dup, Err(ToolError::Parse { .. })) {
-                return Err(String::from("insert_dotted 必须拒绝重复键与标量/子表冲突"));
-            }
         }
         Ok(())
     }

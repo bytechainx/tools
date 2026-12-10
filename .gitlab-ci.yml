@@ -1,4 +1,4 @@
-# GitLab CI — xhyperium/guds-validator（阶段 A 独立自包含流水线）
+# GitLab CI — xhyperium/guds-validator（阶段 A 独立自包含多作业矩阵流水线）
 # 复用内网已审批 rust-ci 固定摘要镜像，待阶段 B 经 Owner 审批完成 32->33 仓原子纳管后切入中央 rust-v2.1.yml。
 stages:
   - verify
@@ -6,11 +6,14 @@ stages:
 variables:
   CARGO_TERM_COLOR: always
 
-rust-verify:
+.rust-ci-base:
   stage: verify
   image: git.xhyperium.com:5050/xhyperium/workspace/rust-ci@sha256:f4eb8f3921413a0e6ed2e382d5836262f6a5a42a93e6aac04638af9bd92bd46e
   tags:
     - ci-rust
+
+rust-verify:
+  extends: .rust-ci-base
   script:
     - rustc --version
     - cargo --version
@@ -20,3 +23,152 @@ rust-verify:
     - cargo test --locked --doc
     - cargo package --locked --no-verify
     - RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+
+rust-msrv:
+  extends: .rust-ci-base
+  script:
+    - |
+      set -euo pipefail
+      RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup \
+        rustup toolchain install 1.74.0 --profile minimal --no-self-update \
+      || RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup \
+        rustup toolchain install 1.74.0 --profile minimal --no-self-update
+      rustc +1.74.0 --version
+      cargo +1.74.0 --version
+      cargo +1.74.0 check --locked --all-targets --all-features
+
+rust-cross-aarch64:
+  extends: .rust-ci-base
+  script:
+    - |
+      set -euo pipefail
+      RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup \
+        rustup target add aarch64-unknown-linux-gnu \
+      || RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup \
+        rustup target add aarch64-unknown-linux-gnu
+      rustc --version
+      cargo --version
+      cargo check --locked --all-targets --all-features --target aarch64-unknown-linux-gnu
+
+subrepo-hygiene-preflight:
+  extends: .rust-ci-base
+  script:
+    - |
+      set -euo pipefail
+      node --input-type=module <<'JS'
+      import fs from "node:fs";
+      import path from "node:path";
+
+      const MAX_RS_LINES = 800;
+      const C8_FILES = [
+        "tests/tdd_contracts.rs",
+        "tests/sdd_spec.rs",
+        "tests/aidd_boundary.rs",
+      ];
+      const FORBIDDEN_PATTERNS = [
+        { name: "unsafe", re: /\bunsafe\b/ },
+        { name: ".unwrap(", re: /\.unwrap\s*\(/ },
+        { name: ".expect(", re: /\.expect\s*\(/ },
+        { name: "panic!", re: /\bpanic\s*!/ },
+        { name: "#[allow(", re: /#!?\s*\[\s*allow\s*\(/ },
+        { name: "#[expect(", re: /#!?\s*\[\s*expect\s*\(/ },
+        { name: "todo!", re: /\btodo\s*!/ },
+        { name: "dbg!", re: /\bdbg\s*!/ },
+      ];
+      const GITIGNORE_RULES = [
+        {
+          id: "omc",
+          label: ".omc/",
+          matchRe: /^(?:\/|\*\*\/)?\.omc(?:\/\*?)?$/,
+          negateRe: /^!(?:\/|\*\*\/)?\.omc(?:\/\*?)?$/,
+        },
+        {
+          id: "graft",
+          label: "/graft/",
+          matchRe: /^(?:\/|\*\*\/)?graft(?:\/\*?)?$/,
+          negateRe: /^!(?:\/|\*\*\/)?graft(?:\/\*?)?$/,
+        },
+      ];
+
+      const errors = [];
+      const rsFiles = [];
+
+      function walkRs(dir) {
+        if (!fs.existsSync(dir)) return;
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          const rel = path.join(dir, ent.name).split(path.sep).join("/");
+          if (ent.isSymbolicLink()) {
+            errors.push(`[SYMLINK] 禁止源码/测试树存在符号链接: ${rel}`);
+            continue;
+          }
+          if (ent.isDirectory()) {
+            walkRs(rel);
+          } else if (ent.isFile() && ent.name.endsWith(".rs")) {
+            rsFiles.push(rel);
+          }
+        }
+      }
+
+      walkRs("src");
+      walkRs("tests");
+      rsFiles.sort();
+
+      // 1) MR-STRUCT-007 + 全仓零禁用模式校验
+      for (const rel of rsFiles) {
+        const raw = fs.readFileSync(rel, "utf8").replace(/\r\n?/g, "\n");
+        const lines = raw.length === 0 ? [] : raw.replace(/\n$/, "").split("\n");
+        if (lines.length > MAX_RS_LINES) {
+          errors.push(`[MR-STRUCT-007] ${rel} 共 ${lines.length} 行，超过上限 ${MAX_RS_LINES} 行`);
+        }
+        for (let i = 0; i < lines.length; i += 1) {
+          const line = lines[i];
+          for (const pat of FORBIDDEN_PATTERNS) {
+            if (pat.re.test(line)) {
+              errors.push(`[HYGIENE] ${rel}:${i + 1} 命中禁用模式 ${pat.name}`);
+            }
+          }
+        }
+      }
+
+      // 2) GITIGNORE-001：.gitignore 必含 .omc/ 与 /graft/
+      if (!fs.existsSync(".gitignore") || !fs.statSync(".gitignore").isFile()) {
+        errors.push("[GITIGNORE-001] 缺少仓根 .gitignore");
+      } else {
+        const raw = fs.readFileSync(".gitignore", "utf8").replace(/^\uFEFF/, "");
+        const covered = new Map(GITIGNORE_RULES.map((r) => [r.id, false]));
+        for (const rawLine of raw.split(/\r\n?|\n/)) {
+          const line = rawLine.replace(/[ \t]+$/, "");
+          if (!line || line.startsWith("#")) continue;
+          for (const r of GITIGNORE_RULES) {
+            if (r.matchRe.test(line)) covered.set(r.id, true);
+            else if (r.negateRe.test(line)) covered.set(r.id, false);
+          }
+        }
+        for (const r of GITIGNORE_RULES) {
+          if (!covered.get(r.id)) {
+            errors.push(`[GITIGNORE-001] .gitignore 缺少必选规则 ${r.label}`);
+          }
+        }
+      }
+
+      // 3) C8：三类核心契约测试文件必须存在且零禁令豁免/离线忽略
+      for (const rel of C8_FILES) {
+        if (!fs.existsSync(rel) || !fs.statSync(rel).isFile()) {
+          errors.push(`[C8] 缺少必需契约测试文件: ${rel}`);
+          continue;
+        }
+        const text = fs.readFileSync(rel, "utf8");
+        if (/#\[\s*ignore\b/.test(text)) {
+          errors.push(`[C8] ${rel} 含 #[ignore]，违反全离线测试契约`);
+        }
+        if (/#!?\s*\[\s*(?:allow|expect)\s*\(/.test(text)) {
+          errors.push(`[C8] ${rel} 含 #[allow(/#[expect( 禁令豁免`);
+        }
+      }
+
+      if (errors.length > 0) {
+        for (const msg of errors) console.error(msg);
+        process.exit(1);
+      }
+      console.log(`subrepo-hygiene-preflight PASS: rs_files=${rsFiles.length}, c8=${C8_FILES.length}, gitignore=ok, forbidden=0`);
+      JS

@@ -1,7 +1,9 @@
-//! [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::impact::analyze_impact`、`guds_validator::error::ToolError`、`guds_validator::json::JsonValue` 与 `std` 文件系统
-//! [OUTPUT]: 提供覆盖符号链接边界、16 MiB 文件体积边界、Git 引用注入边界与 0/1/2 退出码契约边界的 AIDD 边界测试套件
-//! [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 AIDD 安全与边界验证测试，阻断安全防线与退出码契约退化
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+// [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::impact::analyze_impact`、`guds_validator::error::ToolError`、`guds_validator::json::JsonValue` 与 `std` 文件系统
+// [OUTPUT]: 提供覆盖符号链接边界、16 MiB 文件体积边界、Git 引用注入边界与 0/1/2 退出码契约边界的 AIDD 边界测试套件
+// [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 AIDD 安全与边界验证测试，阻断安全防线与退出码契约退化
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
+//! GUDS 校验器 AIDD 边界与安全防护集成测试。
 
 #![forbid(unsafe_code)]
 

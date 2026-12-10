@@ -1,7 +1,9 @@
-//! [INPUT]: 依赖 `guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue}` 与 `guds_validator::deps::{detect_cycles, parse_cargo_deps}`
-//! [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描的 TDD 核心契约边界测试套件
-//! [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 TDD 单元契约集成测试，确保核心纯函数不变量零回归
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+// [INPUT]: 依赖 `guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue}` 与 `guds_validator::deps::{detect_cycles, parse_cargo_deps}`
+// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键与重开拦截）的 TDD 核心契约边界测试套件
+// [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 TDD 单元契约集成测试，确保核心纯函数不变量零回归
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
+//! GUDS 校验器 TDD 契约集成测试。
 
 #![forbid(unsafe_code)]
 
@@ -305,6 +307,62 @@ fn tdd_parse_cargo_deps_deep_nesting_and_malformed_strings_do_not_hang() -> Resu
         if !deps.is_empty() {
             return Err(format!("{label} 不应提取出任何伪依赖，实际={deps:?}"));
         }
+    }
+    Ok(())
+}
+
+/// 10. `parse_cargo_deps` 必须对标准 `[table]` 重复键（含 `[dependencies]` 覆盖攻击）、重复 `[table]` 表头及内联表重复键 fail-closed，且放行合法隐式父表与 `[[bin]]`。
+#[test]
+fn tdd_parse_cargo_deps_rejects_duplicate_table_keys_headers_and_inline_dups() -> Result<(), String>
+{
+    let invalid_cases = [
+        (
+            "[dependencies] 重复键覆盖攻击",
+            "[dependencies]\ndecimalx = { path = \"../decimalx\" }\ndecimalx = \"0.1\"\n",
+        ),
+        (
+            "[dependencies] 点号键重复",
+            "[dependencies]\ndecimalx.path = \"../decimalx\"\ndecimalx.path = \"../other\"\n",
+        ),
+        (
+            "[dependencies] 标量与点号子表冲突",
+            "[dependencies]\ndecimalx = \"0.1\"\ndecimalx.path = \"../decimalx\"\n",
+        ),
+        (
+            "重复声明 [dependencies] 表头",
+            "[dependencies]\nkernel = \"0.1\"\n[dependencies]\ndecimalx = \"0.1\"\n",
+        ),
+        (
+            "重复声明 [dependencies] 并覆盖已有键",
+            "[dependencies]\ndecimalx = { path = \"../decimalx\" }\n[dependencies]\ndecimalx = \"0.1\"\n",
+        ),
+        (
+            "内联表重复键",
+            "[dependencies]\ndecimalx = { path = \"../a\", path = \"../b\" }\n",
+        ),
+        (
+            "内联表标量与点号键冲突",
+            "[dependencies]\ndecimalx = { path = \"../a\", path.extra = \"1\" }\n",
+        ),
+    ];
+    for (label, raw) in invalid_cases {
+        let deps = parse_cargo_deps(raw);
+        if !deps.is_empty() {
+            return Err(format!(
+                "{label} 必须 fail-closed 返回空依赖，实际={deps:?}"
+            ));
+        }
+    }
+    let legal = concat!(
+        "[dependencies.temporal]\npath = \"../temporal\"\n",
+        "[dependencies]\nclickhousex = \"0.2\"\n",
+        "[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n",
+    );
+    let ok_deps = parse_cargo_deps(legal);
+    if ok_deps != vec!["clickhousex", "temporal"] {
+        return Err(format!(
+            "合法隐式父表与 [[bin]] 应正常解析，实际={ok_deps:?}"
+        ));
     }
     Ok(())
 }

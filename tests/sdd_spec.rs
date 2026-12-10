@@ -1,7 +1,9 @@
-//! [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue` 与 `std::fs`
-//! [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 6 项规范/R4 对抗回归的 SDD 规格不变量测试套件
-//! [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 SDD 规格验证测试，锁定需求规格与实现行为同构
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+// [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue` 与 `std::fs`
+// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 6 项规范/R4 对抗回归的 SDD 规格不变量测试套件
+// [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 SDD 规格验证测试，锁定需求规格与实现行为同构
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
+//! GUDS 校验器 SDD 规范契约集成测试。
 
 #![forbid(unsafe_code)]
 

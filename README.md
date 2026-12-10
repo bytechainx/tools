@@ -45,7 +45,7 @@ GUDS v1.0.0 独立离线 Rust 治理校验器与影响分析 CLI。
 
 ## 技术约束与安全基线
 
-- **零外部依赖**：`Cargo.toml` 中 `[dependencies]` 为空，纯 Rust `std` 实现（`edition = "2021"`，`rust-version = "1.71"`），确保 100% 离线确定性编译。
+- **零外部依赖**：`Cargo.toml` 中 `[dependencies]` 为空，纯 Rust `std` 实现（`edition = "2021"`，`rust-version = "1.74"`），确保 100% 离线确定性编译。
 - **内存与崩溃安全**：`Cargo.toml` 启用组织 P0 `[lints.rust]` / `[lints.clippy]`，并在库入口同步声明 `#![forbid(unsafe_code)]` 与 `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::dbg_macro)]`；`ToolError` 标注 `#[non_exhaustive]` 并暴露稳定错误码 `ToolError::code()`。
 - **防符号链接与路径穿越**：文件读取统一经 `read_utf8_no_symlink`（逐段校验从根到目标文件的完整祖先链，拒绝任意层级软链）或 `read_contained_utf8_no_symlink`（拒绝绝对路径、`..`、`.`、空段、反斜杠、NUL 与任意软链，确保严格位于基目录内），并强制单文件读取上限 `MAX_FILE_BYTES = 16 MiB` 防止 OOM。
 - **严格 RFC 8259 JSON 解析**：拒绝重复对象键（前置拦截避免解析大子树）、尾随垃圾字符、未转义控制字符，按 Unicode 标量报告行列号，并限制最大嵌套深度为 `128`。
