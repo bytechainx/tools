@@ -32,16 +32,23 @@ GUDS v1.0.0 独立离线 Rust 治理校验器与影响分析 CLI。
 
 | 退出码 | 含义 | 典型场景 |
 |---|---|---|
-| `0` | 校验通过（`status == "PASS"`） | 全部已启用检查项无违规发现 |
-| `1` | 存在治理发现项（`status != "PASS"`） | 命中任一违规规则、发现缺证或发布状态未就绪（`FAIL` / `NOT_READY`） |
-| `2` | 工具级错误（`ToolError`） | 命令行参数非法、文件不存在、命中符号链接拒绝读取、JSON 语法/重复键错误、Git 执行失败 |
+| `0` | 校验通过或观测放行（`status` 为 `"PASS"` / `"READY"`，或 `release-check --advisory`） | 全部已启用检查项无违规发现，或发布预检处于只读观测模式 |
+| `1` | 存在治理发现项（`status` 为 `"FAIL"` / `"NOT_READY"`） | 命中任一违规规则、发现缺证或发布状态未就绪 |
+| `2` | 工具级错误（`ToolError`，JSON 模式下 `status == "ERROR"`） | 命令行参数非法、文件不存在、命中符号链接或越界路径、超大文件超限、JSON 语法/重复键错误、Git 执行失败 |
+
+## JSON 报告与错误信封契约
+
+`--json` 模式下，全部子命令输出与工作区 JS 校验器完全同构的确定性 JSON 信封：
+
+- **常规报告（`ValidationReport`）**：固定包含 `schema_version`（`1`）、`checker_version`、`command`、`status`、`summary`、`findings`。
+- **工具错误（`ToolError`，退出码 `2`）**：固定包含 `schema_version`（`1`）、`checker_version`、`command`、`status`（`"ERROR"`）、`error`、`summary`（`{}`）、`findings`（`[]`）。
 
 ## 技术约束与安全基线
 
 - **零外部依赖**：`Cargo.toml` 中 `[dependencies]` 为空，纯 Rust `std` 实现（`edition = "2021"`，`rust-version = "1.71"`），确保 100% 离线确定性编译。
-- **内存与崩溃安全**：库入口启用 `#![forbid(unsafe_code)]`，生产路径禁止 `unwrap()`、`expect()`、`panic!()`。
-- **防符号链接遍历**：文件读取统一经 `read_utf8_no_symlink` 先执行 `fs::symlink_metadata` 检查，拒绝符号链接目标。
-- **严格 RFC 8259 JSON 解析**：拒绝重复对象键、尾随垃圾字符、未转义控制字符，并限制最大嵌套深度为 `128`。
+- **内存与崩溃安全**：`Cargo.toml` 启用组织 P0 `[lints.rust]` / `[lints.clippy]`，并在库入口同步声明 `#![forbid(unsafe_code)]` 与 `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::dbg_macro)]`；`ToolError` 标注 `#[non_exhaustive]` 并暴露稳定错误码 `ToolError::code()`。
+- **防符号链接与路径穿越**：文件读取统一经 `read_utf8_no_symlink`（逐段校验从根到目标文件的完整祖先链，拒绝任意层级软链）或 `read_contained_utf8_no_symlink`（拒绝绝对路径、`..`、`.`、空段、反斜杠、NUL 与任意软链，确保严格位于基目录内），并强制单文件读取上限 `MAX_FILE_BYTES = 16 MiB` 防止 OOM。
+- **严格 RFC 8259 JSON 解析**：拒绝重复对象键（前置拦截避免解析大子树）、尾随垃圾字符、未转义控制字符，按 Unicode 标量报告行列号，并限制最大嵌套深度为 `128`。
 
 ## 离线编译、门禁与测试命令
 

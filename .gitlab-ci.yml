@@ -1,0 +1,21 @@
+# GitLab CI — xhyperium/guds-validator（阶段 A 独立自包含流水线）
+# 复用内网已审批 rust-ci 固定摘要镜像，待阶段 B 经 Owner 审批完成 32->33 仓原子纳管后切入中央 rust-v2.1.yml。
+stages:
+  - verify
+
+variables:
+  CARGO_TERM_COLOR: always
+
+rust-verify:
+  stage: verify
+  image: git.xhyperium.com:5050/xhyperium/workspace/rust-ci@sha256:f4eb8f3921413a0e6ed2e382d5836262f6a5a42a93e6aac04638af9bd92bd46e
+  tags:
+    - ci-rust
+  script:
+    - rustc --version
+    - cargo --version
+    - cargo fmt --all -- --check
+    - cargo clippy --locked --all-targets --all-features -- -D warnings
+    - cargo test --locked --all-features
+    - cargo test --locked --doc
+    - cargo package --locked --no-verify

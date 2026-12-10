@@ -1,5 +1,5 @@
-// [INPUT]: 依赖标准库 std::collections::BTreeMap、std::error::Error、std::fmt 与 crate::json::JsonValue
-// [OUTPUT]: 提供 ToolError、Finding、ValidationReport 及其确定性 JSON 序列化与退出码映射
+// [INPUT]: 依赖标准库 std::collections::BTreeMap、std::error::Error、std::fmt、crate::json::JsonValue 与 crate::{CHECKER_VERSION, SCHEMA_VERSION}
+// [OUTPUT]: 提供 #[non_exhaustive] ToolError（含 code 与同构 JSON 错误信封）、Finding、ValidationReport 及其确定性 JSON 序列化与退出码映射
 // [POS]: guds-validator 核心底座的统一错误与报告契约层，供全部校验模块与 CLI 入口共用
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -13,10 +13,11 @@ use crate::json::JsonValue;
 
 /// 工具执行期错误（对应 CLI 退出码 `2`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToolError {
     /// 命令行参数或调用选项非法。
     InvalidArg(String),
-    /// 文件系统读取失败或路径安全校验失败（如拒绝符号链接）。
+    /// 文件系统读取失败或路径安全校验失败（如拒绝符号链接、路径越界或文件超限）。
     Io {
         /// 目标文件路径。
         path: String,
@@ -34,6 +35,56 @@ pub enum ToolError {
     Git(String),
 }
 
+impl ToolError {
+    /// 返回工具级错误的稳定机器可读错误码。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidArg(_) => "INVALID_ARG",
+            Self::Io { .. } => "IO_ERROR",
+            Self::Parse { .. } => "PARSE_ERROR",
+            Self::Git(_) => "GIT_ERROR",
+        }
+    }
+
+    /// 按显式版本与子命令信息构造与 JS 校验器完全同构的 `ToolError` JSON 错误信封。
+    ///
+    /// 信封固定包含：`schema_version`、`checker_version`、`command`、`status`（`"ERROR"`）、
+    /// `error`、`summary`（`{}`）、`findings`（`[]`）。
+    pub fn to_json_envelope(
+        &self,
+        schema_version: u32,
+        checker_version: &str,
+        command: Option<&str>,
+    ) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            String::from("schema_version"),
+            JsonValue::Int(i64::from(schema_version)),
+        );
+        map.insert(
+            String::from("checker_version"),
+            JsonValue::Str(checker_version.to_string()),
+        );
+        map.insert(
+            String::from("command"),
+            command.map_or(JsonValue::Null, |cmd| JsonValue::Str(cmd.to_string())),
+        );
+        map.insert(
+            String::from("status"),
+            JsonValue::Str(String::from("ERROR")),
+        );
+        map.insert(String::from("error"), JsonValue::Str(self.to_string()));
+        map.insert(String::from("summary"), JsonValue::Object(BTreeMap::new()));
+        map.insert(String::from("findings"), JsonValue::Array(Vec::new()));
+        JsonValue::Object(map)
+    }
+
+    /// 使用默认 `SCHEMA_VERSION` 与 `CHECKER_VERSION` 构造与 JS 同构的 `ToolError` JSON 信封。
+    pub fn to_json(&self, command: Option<&str>) -> JsonValue {
+        self.to_json_envelope(crate::SCHEMA_VERSION, crate::CHECKER_VERSION, command)
+    }
+}
+
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -45,6 +96,7 @@ impl fmt::Display for ToolError {
     }
 }
 
+// EXCEPTION(R-ERR-004): ToolError 需实现 Clone + PartialEq + Eq 以保持跨模块确定性契约与测试断言兼容，底层 I/O 与解析错误均在中文 detail 字段中保留完整路径与失败原因上下文。
 impl Error for ToolError {}
 
 /// 单条治理校验发现项。
@@ -79,10 +131,13 @@ impl Finding {
     /// 将发现项转换为确定性 `JsonValue` 对象。
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
-        map.insert("code".to_string(), JsonValue::Str(self.code.clone()));
-        map.insert("file".to_string(), JsonValue::Str(self.file.clone()));
-        map.insert("path".to_string(), JsonValue::Str(self.path.clone()));
-        map.insert("message".to_string(), JsonValue::Str(self.message.clone()));
+        map.insert(String::from("code"), JsonValue::Str(self.code.clone()));
+        map.insert(String::from("file"), JsonValue::Str(self.file.clone()));
+        map.insert(String::from("path"), JsonValue::Str(self.path.clone()));
+        map.insert(
+            String::from("message"),
+            JsonValue::Str(self.message.clone()),
+        );
         JsonValue::Object(map)
     }
 }
@@ -96,7 +151,7 @@ pub struct ValidationReport {
     pub checker_version: String,
     /// 本次执行的子命令名称（如 `validate`、`impact`、`release-check`）。
     pub command: String,
-    /// 报告状态（`"PASS"` 表示通过，其余状态如 `"FAIL"` / `"NOT_READY"` 映射为非零退出码）。
+    /// 报告状态（`"PASS"` / `"READY"` 表示通过，`"FAIL"` / `"NOT_READY"` 映射为 `1`，`"ERROR"` 映射为 `2`）。
     pub status: String,
     /// 按确定性顺序排列的发现项列表。
     pub findings: Vec<Finding>,
@@ -105,63 +160,120 @@ pub struct ValidationReport {
 }
 
 impl ValidationReport {
-    /// 根据报告状态计算标准 CLI 退出码：`"PASS"` 返回 `0`，其余状态返回 `1`。
+    /// 根据报告状态与只读观测模式计算标准 CLI 退出码：
+    /// - `"PASS"` 或 `"READY"` 返回 `0`；
+    /// - `release-check` 在 `summary.advisory == true` 时返回 `0`；
+    /// - `"ERROR"` 返回 `2`；
+    /// - 其余治理发现状态（`"FAIL"` / `"NOT_READY"` 等）返回 `1`。
     pub fn exit_code(&self) -> i32 {
-        if self.status == "PASS" {
-            0
-        } else {
-            1
+        if self.status == "PASS" || self.status == "READY" {
+            return 0;
         }
+        if self.status == "ERROR" {
+            return 2;
+        }
+        if self.command == "release-check"
+            && self.summary.get("advisory").and_then(JsonValue::as_bool) == Some(true)
+        {
+            return 0;
+        }
+        1
     }
 
-    /// 将完整报告转换为确定性 `JsonValue` 对象。
+    /// 将完整报告转换为与 JS 校验器同构的确定性 `JsonValue` 对象。
+    ///
+    /// 固定包含：`schema_version`、`checker_version`、`command`、`status`、`summary`、`findings`。
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert(
-            "schema_version".to_string(),
+            String::from("schema_version"),
             JsonValue::Int(i64::from(self.schema_version)),
         );
         map.insert(
-            "checker_version".to_string(),
+            String::from("checker_version"),
             JsonValue::Str(self.checker_version.clone()),
         );
-        map.insert("command".to_string(), JsonValue::Str(self.command.clone()));
-        map.insert("status".to_string(), JsonValue::Str(self.status.clone()));
         map.insert(
-            "findings".to_string(),
+            String::from("command"),
+            JsonValue::Str(self.command.clone()),
+        );
+        map.insert(String::from("status"), JsonValue::Str(self.status.clone()));
+        map.insert(String::from("summary"), self.summary.clone());
+        map.insert(
+            String::from("findings"),
             JsonValue::Array(self.findings.iter().map(Finding::to_json).collect()),
         );
-        map.insert("summary".to_string(), self.summary.clone());
         JsonValue::Object(map)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
+    use super::{Finding, ToolError, ValidationReport};
+    use crate::json::JsonValue;
 
     #[test]
-    fn tool_error_display_is_chinese() {
-        let arg_err = ToolError::InvalidArg("缺少 --root 参数".to_string());
+    fn tool_error_display_code_and_json_envelope() {
+        let arg_err = ToolError::InvalidArg(String::from("缺少 --root 参数"));
         assert_eq!(arg_err.to_string(), "命令行参数非法：缺少 --root 参数");
+        assert_eq!(arg_err.code(), "INVALID_ARG");
 
         let io_err = ToolError::Io {
-            path: "crates.lock.json".to_string(),
-            detail: "文件不存在".to_string(),
+            path: String::from("crates.lock.json"),
+            detail: String::from("文件不存在"),
         };
         assert_eq!(
             io_err.to_string(),
             "文件读取失败（crates.lock.json）：文件不存在"
         );
+        assert_eq!(io_err.code(), "IO_ERROR");
 
         let parse_err = ToolError::Parse {
-            path: "a.json".to_string(),
-            detail: "重复键".to_string(),
+            path: String::from("a.json"),
+            detail: String::from("重复键"),
         };
         assert_eq!(parse_err.to_string(), "文件解析失败（a.json）：重复键");
+        assert_eq!(parse_err.code(), "PARSE_ERROR");
 
-        let git_err = ToolError::Git("无法解析基准引用".to_string());
+        let git_err = ToolError::Git(String::from("无法解析基准引用"));
         assert_eq!(git_err.to_string(), "Git 执行失败：无法解析基准引用");
+        assert_eq!(git_err.code(), "GIT_ERROR");
+
+        let env = arg_err.to_json(Some("validate"));
+        assert_eq!(
+            env.get("schema_version").and_then(JsonValue::as_i64),
+            Some(1)
+        );
+        assert_eq!(
+            env.get("checker_version").and_then(JsonValue::as_str),
+            Some(crate::CHECKER_VERSION)
+        );
+        assert_eq!(
+            env.get("command").and_then(JsonValue::as_str),
+            Some("validate")
+        );
+        assert_eq!(env.get("status").and_then(JsonValue::as_str), Some("ERROR"));
+        assert_eq!(
+            env.get("error").and_then(JsonValue::as_str),
+            Some("命令行参数非法：缺少 --root 参数")
+        );
+        assert_eq!(
+            env.get("summary")
+                .and_then(JsonValue::as_object)
+                .map(BTreeMap::len),
+            Some(0)
+        );
+        assert_eq!(
+            env.get("findings")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(0)
+        );
+
+        let null_cmd_env = git_err.to_json(None);
+        assert_eq!(null_cmd_env.get("command"), Some(&JsonValue::Null));
     }
 
     #[test]
@@ -191,13 +303,13 @@ mod tests {
     #[test]
     fn validation_report_exit_code_and_to_json() {
         let mut summary = BTreeMap::new();
-        summary.insert("total_findings".to_string(), JsonValue::Int(0));
+        summary.insert(String::from("total_findings"), JsonValue::Int(0));
 
         let pass_report = ValidationReport {
             schema_version: 1,
-            checker_version: "guds-validator-rs/0.1.0".to_string(),
-            command: "validate".to_string(),
-            status: "PASS".to_string(),
+            checker_version: String::from(crate::CHECKER_VERSION),
+            command: String::from("validate"),
+            status: String::from("PASS"),
             findings: Vec::new(),
             summary: JsonValue::obj(summary),
         };
@@ -208,7 +320,16 @@ mod tests {
             json.get("schema_version").and_then(JsonValue::as_i64),
             Some(1)
         );
+        assert_eq!(
+            json.get("checker_version").and_then(JsonValue::as_str),
+            Some(crate::CHECKER_VERSION)
+        );
+        assert_eq!(
+            json.get("command").and_then(JsonValue::as_str),
+            Some("validate")
+        );
         assert_eq!(json.get("status").and_then(JsonValue::as_str), Some("PASS"));
+        assert!(json.get("summary").is_some());
         assert_eq!(
             json.get("findings")
                 .and_then(JsonValue::as_array)
@@ -217,10 +338,33 @@ mod tests {
         );
 
         let fail_report = ValidationReport {
-            status: "FAIL".to_string(),
+            status: String::from("FAIL"),
             findings: vec![Finding::new("C1", "f", "$", "异常")],
-            ..pass_report
+            ..pass_report.clone()
         };
         assert_eq!(fail_report.exit_code(), 1);
+
+        let ready_report = ValidationReport {
+            command: String::from("release-check"),
+            status: String::from("READY"),
+            ..pass_report.clone()
+        };
+        assert_eq!(ready_report.exit_code(), 0);
+
+        let mut adv_summary = BTreeMap::new();
+        adv_summary.insert(String::from("advisory"), JsonValue::Bool(true));
+        let advisory_report = ValidationReport {
+            command: String::from("release-check"),
+            status: String::from("NOT_READY"),
+            summary: JsonValue::obj(adv_summary),
+            ..pass_report.clone()
+        };
+        assert_eq!(advisory_report.exit_code(), 0);
+
+        let err_report = ValidationReport {
+            status: String::from("ERROR"),
+            ..pass_report
+        };
+        assert_eq!(err_report.exit_code(), 2);
     }
 }

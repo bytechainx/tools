@@ -20,7 +20,7 @@ pub enum JsonValue {
     Bool(bool),
     /// 64 位有符号整数。
     Int(i64),
-    /// 64 位有限浮点数。
+    /// 64 位有限浮点数（超出 `i64` 范围的整数亦以有限 `f64` 存储）。
     Float(f64),
     /// UTF-8 字符串。
     Str(String),
@@ -57,7 +57,7 @@ impl JsonValue {
         }
     }
 
-    /// 若当前值为整数，返回其 `i64`。
+    /// 若当前值为 `i64` 整数，返回其值（超出 `i64` 范围降级为 `Float` 的数值返回 `None`）。
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
@@ -90,7 +90,8 @@ impl JsonValue {
 /// 按 RFC 8259 严格解析 JSON 文本。
 ///
 /// 支持 UTF-8、标准转义与 UTF-16 代理对（`\uXXXX`）、整数/浮点/科学计数法；
-/// 拒绝重复对象键、尾随垃圾字符、未转义控制字符、前导零及超过 128 层的嵌套结构。
+/// 拒绝重复对象键（前置拦截避免解析重复键子树）、尾随垃圾字符、未转义控制字符、前导零及超过 128 层的嵌套结构。
+/// 超过 `i64` 范围的整数字面量在有限范围内以 `JsonValue::Float` 存储，超出有限浮点范围则报错。
 ///
 /// # Errors
 ///
@@ -148,15 +149,27 @@ impl<'a> Parser<'a> {
         self.pos - start
     }
 
+    /// 构造带行号、Unicode 标量列号与字节偏移的中文诊断消息。
     fn err(&self, detail: impl std::fmt::Display) -> String {
-        let prefix = self.bytes.get(..self.pos).unwrap_or(&[]);
-        let (line, col) = prefix.iter().fold((1usize, 1usize), |(l, c), &b| {
-            if b == b'\n' {
-                (l + 1, 1)
-            } else {
-                (l, c + 1)
-            }
-        });
+        let (line, col) = match self.src.get(..self.pos) {
+            Some(prefix) => prefix.chars().fold((1usize, 1usize), |(l, c), ch| {
+                if ch == '\n' {
+                    (l + 1, 1)
+                } else {
+                    (l, c + 1)
+                }
+            }),
+            None => self.bytes.get(..self.pos).unwrap_or(&[]).iter().fold(
+                (1usize, 1usize),
+                |(l, c), &b| {
+                    if b == b'\n' {
+                        (l + 1, 1)
+                    } else {
+                        (l, c + 1)
+                    }
+                },
+            ),
+        };
         format!("第 {line} 行第 {col} 列（字节偏移 {}）：{detail}", self.pos)
     }
 
@@ -236,11 +249,12 @@ impl<'a> Parser<'a> {
             if !self.consume_byte(b':') {
                 return Err(self.err("对象键后期望 ':'"));
             }
-            let val = self.parse_value(next_depth)?;
+            // 在解析值子树之前先行拒绝重复键，避免大子树无谓解析。
             if map.contains_key(&key) {
                 self.pos = key_pos;
                 return Err(self.err(format!("对象存在重复键 \"{key}\"")));
             }
+            let val = self.parse_value(next_depth)?;
             map.insert(key, val);
             self.skip_ws();
             if self.consume_byte(b',') {
@@ -454,8 +468,8 @@ fn write_escaped_str(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
         }
@@ -504,11 +518,11 @@ fn write_seq<T, I, F>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse_json, to_json_pretty, to_json_string, JsonValue};
 
     #[test]
     fn parse_primitives_escapes_and_surrogates() {
-        let src = r#"{"n":null,"t":true,"f":false,"i":-42,"fl":3.5e-2,"s":"你好\n\t\"\\\/\b\f\u0041\uD83D\uDE00","a":[1,2.0,{"k":"v"}]}"#;
+        let src = r#"{"n":null,"t":true,"f":false,"i":-42,"fl":3.5e-2,"s":"你好\n\t\"\\\/\b\f\u0001\u0041\uD83D\uDE00","a":[1,2.0,{"k":"v"}]}"#;
         let parsed = parse_json(src);
         assert!(parsed.is_ok(), "合法 JSON 应解析成功：{parsed:?}");
         if let Ok(val) = parsed {
@@ -519,9 +533,11 @@ mod tests {
             assert_eq!(val.get("fl"), Some(&JsonValue::Float(0.035)));
             assert_eq!(
                 val.get("s").and_then(JsonValue::as_str),
-                Some("你好\n\t\"\\/\u{0008}\u{000C}A😀")
+                Some("你好\n\t\"\\/\u{0008}\u{000C}\u{0001}A😀")
             );
-            assert_eq!(parse_json(&to_json_string(&val)), Ok(val.clone()));
+            let compact = to_json_string(&val);
+            assert!(compact.contains("\\u0001"));
+            assert_eq!(parse_json(&compact), Ok(val.clone()));
             assert_eq!(parse_json(&to_json_pretty(&val)), Ok(val));
         }
     }
@@ -529,6 +545,7 @@ mod tests {
     #[test]
     fn reject_duplicate_keys_trailing_garbage_and_bad_syntax() {
         assert!(parse_json(r#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_json(r#"{"a":1,"a":invalid_value}"#).is_err());
         assert!(parse_json(r#"{"a":1} extra"#).is_err());
         assert!(parse_json(r#"[1,2,]"#).is_err());
         assert!(parse_json(r#"{"a":01}"#).is_err());
@@ -536,6 +553,12 @@ mod tests {
         assert!(parse_json(r#"{"a":"\uDE00"}"#).is_err());
         assert!(parse_json("{\"a\":\"x\ny\"}").is_err());
         assert!(parse_json("1e400").is_err());
+
+        let cn_err = parse_json("{\"中文\": @}");
+        assert!(cn_err.is_err());
+        if let Err(msg) = cn_err {
+            assert!(msg.contains("第 1 行第 8 列"), "中文列号统计异常：{msg}");
+        }
     }
 
     #[test]

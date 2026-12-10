@@ -1,6 +1,6 @@
-//! [INPUT]: 依赖 guds_validator 暴露的 ValidateOptions、ImpactOptions、ReleaseCheckOptions、run_validate、run_impact、run_release_check、ToolError、ValidationReport、JsonValue、to_json_pretty、to_json_string、SCHEMA_VERSION、CHECKER_VERSION 与 std 进程及标准流
-//! [OUTPUT]: 提供 guds-validator 独立离线 CLI 二进制入口，支持 validate、impact、release-check 子命令与 0/1/2 退出码契约
-//! [POS]: guds-validator 仓的唯一二进制组合根，负责命令行参数解析、防重复与防注入校验、JSON 与人类可读输出渲染及退出码映射
+//! [INPUT]: 依赖 `guds_validator` 暴露的 `ValidateOptions`、`ImpactOptions`、`ReleaseCheckOptions`、`run_validate`、`run_impact`、`run_release_check`、`ValidationReport`、`JsonValue`、`to_json_pretty`、`to_json_string`、`SCHEMA_VERSION`、`CHECKER_VERSION` 与 `std` 进程及标准流
+//! [OUTPUT]: 提供 `guds-validator` 独立离线 CLI 二进制入口，支持 `validate`、`impact`、`release-check` 子命令与 0/1/2 退出码契约
+//! [POS]: `guds-validator` 仓的唯一二进制组合根，负责命令行参数解析、防重复与防注入校验、JSON 与人类可读输出渲染及退出码映射
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 #![forbid(unsafe_code)]
@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use guds_validator::error::{ToolError, ValidationReport};
+use guds_validator::error::ValidationReport;
 use guds_validator::json::{to_json_pretty, to_json_string, JsonValue};
 use guds_validator::{
     run_impact, run_release_check, run_validate, ImpactOptions, ReleaseCheckOptions,
@@ -34,11 +34,11 @@ enum OutputFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValueKind {
-    /// 普通非空参数值（路径、时间戳、检查项 CSV），禁止以 `-` 开头以免误吞下一选项。
+    /// 普通非空参数值（路径、时间戳、检查项 CSV），禁止空串或以 `-` 开头以免误吞下一选项。
     NonEmpty,
-    /// Git 引用参数（`--base` / `--head`），禁止以 `-` 开头或含空白/控制字符以防参数注入。
+    /// Git 引用参数（`--base` / `--head`），禁止空串、`-` 前缀、空白/控制字符及范围语法以防注入。
     GitRef,
-    /// 变更文件 CSV（`--files`），允许空串表示空变更集，但禁止误吞选项开关。
+    /// 变更文件 CSV（`--files`），禁止空串与误吞选项开关。
     CsvFiles,
 }
 
@@ -51,7 +51,7 @@ enum CliAction {
     ReleaseCheck(ReleaseCheckOptions, OutputFormat),
 }
 
-/// 有状态命令行选项解析器，统一保证去重、缺值拦截与安全校验。
+/// 有状态命令行选项解析器，统一保证去重、缺值拦截、空值拒绝与安全校验。
 #[derive(Debug)]
 struct ArgParser<'a> {
     args: &'a [String],
@@ -68,7 +68,7 @@ impl<'a> ArgParser<'a> {
         }
     }
 
-    fn next_flag(&mut self) -> Result<Option<(&'a str, Option<&'a str>)>, ToolError> {
+    fn next_flag(&mut self) -> Result<Option<(&'a str, Option<&'a str>)>, String> {
         let Some(arg) = self.args.get(self.idx) else {
             return Ok(None);
         };
@@ -82,14 +82,14 @@ impl<'a> ArgParser<'a> {
         }))
     }
 
-    fn mark_seen(&mut self, flag: &str) -> Result<(), ToolError> {
+    fn mark_seen(&mut self, flag: &str) -> Result<(), String> {
         if !self.seen.insert(flag.to_string()) {
             return Err(invalid(format!("选项 {flag} 不允许重复指定")));
         }
         Ok(())
     }
 
-    fn flag(&mut self, flag: &str, inline_val: Option<&str>) -> Result<(), ToolError> {
+    fn flag(&mut self, flag: &str, inline_val: Option<&str>) -> Result<(), String> {
         self.mark_seen(flag)?;
         if let Some(val) = inline_val {
             return Err(invalid(format!("开关选项 {flag} 不接受赋值参数: {val}")));
@@ -102,7 +102,7 @@ impl<'a> ArgParser<'a> {
         flag: &str,
         inline_val: Option<&str>,
         kind: ValueKind,
-    ) -> Result<String, ToolError> {
+    ) -> Result<String, String> {
         self.mark_seen(flag)?;
         let raw = match inline_val {
             Some(val) => val,
@@ -118,14 +118,14 @@ impl<'a> ArgParser<'a> {
         Ok(raw.to_string())
     }
 
-    fn path(&mut self, flag: &str, val: Option<&str>) -> Result<PathBuf, ToolError> {
+    fn path(&mut self, flag: &str, val: Option<&str>) -> Result<PathBuf, String> {
         self.value(flag, val, ValueKind::NonEmpty)
             .map(PathBuf::from)
     }
 }
 
-fn invalid(msg: impl Into<String>) -> ToolError {
-    ToolError::InvalidArg(msg.into())
+fn invalid(msg: impl Into<String>) -> String {
+    format!("命令行参数非法：{}", msg.into())
 }
 
 fn main() -> ExitCode {
@@ -135,18 +135,26 @@ fn main() -> ExitCode {
     } else {
         OutputFormat::Human
     };
+    let command_hint = detect_command(&args);
     match execute(&args) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(1) => ExitCode::from(1),
         Ok(_) => ExitCode::from(2),
         Err(err) => {
-            render_tool_error(&err, format_hint);
+            render_tool_error(command_hint, &err, format_hint);
             ExitCode::from(2)
         }
     }
 }
 
-fn execute(args: &[String]) -> Result<i32, ToolError> {
+fn detect_command(args: &[String]) -> &str {
+    args.first()
+        .map(String::as_str)
+        .filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
+        .unwrap_or("cli")
+}
+
+fn execute(args: &[String]) -> Result<i32, String> {
     match parse_cli(args)? {
         CliAction::Help => {
             write_stdout(&usage_text());
@@ -156,9 +164,18 @@ fn execute(args: &[String]) -> Result<i32, ToolError> {
             write_stdout(CHECKER_VERSION);
             Ok(0)
         }
-        CliAction::Validate(opts, fmt) => Ok(finish_report(&run_validate(&opts)?, fmt)),
-        CliAction::Impact(opts, fmt) => Ok(finish_report(&run_impact(&opts)?, fmt)),
-        CliAction::ReleaseCheck(opts, fmt) => Ok(finish_report(&run_release_check(&opts)?, fmt)),
+        CliAction::Validate(opts, fmt) => {
+            let report = run_validate(&opts).map_err(|err| err.to_string())?;
+            Ok(finish_report(&report, fmt))
+        }
+        CliAction::Impact(opts, fmt) => {
+            let report = run_impact(&opts).map_err(|err| err.to_string())?;
+            Ok(finish_report(&report, fmt))
+        }
+        CliAction::ReleaseCheck(opts, fmt) => {
+            let report = run_release_check(&opts).map_err(|err| err.to_string())?;
+            Ok(finish_report(&report, fmt))
+        }
     }
 }
 
@@ -167,14 +184,13 @@ fn finish_report(report: &ValidationReport, format: OutputFormat) -> i32 {
     report.exit_code()
 }
 
-fn parse_cli(args: &[String]) -> Result<CliAction, ToolError> {
+fn parse_cli(args: &[String]) -> Result<CliAction, String> {
     let Some(first) = args.first() else {
         return Err(invalid(
             "缺少子命令，请使用 validate、impact 或 release-check（可用 --help 查看用法）",
         ));
     };
     let rest = &args[1..];
-    let is_help = rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help");
     match first.as_str() {
         "-h" | "--help" if rest.is_empty() => Ok(CliAction::Help),
         "-V" | "--version" if rest.is_empty() => Ok(CliAction::Version),
@@ -182,7 +198,6 @@ fn parse_cli(args: &[String]) -> Result<CliAction, ToolError> {
             "选项 {first} 不接受额外参数: {}",
             rest.join(" ")
         ))),
-        "validate" | "impact" | "release-check" if is_help => Ok(CliAction::Help),
         "validate" => parse_validate(rest),
         "impact" => parse_impact(rest),
         "release-check" => parse_release_check(rest),
@@ -192,7 +207,7 @@ fn parse_cli(args: &[String]) -> Result<CliAction, ToolError> {
     }
 }
 
-fn parse_validate(args: &[String]) -> Result<CliAction, ToolError> {
+fn parse_validate(args: &[String]) -> Result<CliAction, String> {
     let mut p = ArgParser::new(args);
     let mut opts = ValidateOptions {
         root: default_root(),
@@ -210,6 +225,10 @@ fn parse_validate(args: &[String]) -> Result<CliAction, ToolError> {
 
     while let Some((flag, val)) = p.next_flag()? {
         match flag {
+            "-h" | "--help" => {
+                p.flag(flag, val)?;
+                return Ok(CliAction::Help);
+            }
             "--root" => opts.root = p.path(flag, val)?,
             "--contracts-dir" => opts.contracts_dir = Some(p.path(flag, val)?),
             "--ownership-file" => opts.ownership_file = Some(p.path(flag, val)?),
@@ -225,7 +244,7 @@ fn parse_validate(args: &[String]) -> Result<CliAction, ToolError> {
                 opts.scan_cargo = true;
             }
             "--checks" => {
-                opts.checks = parse_checks_csv(&p.value(flag, val, ValueKind::NonEmpty)?)?
+                opts.checks = parse_checks_csv(&p.value(flag, val, ValueKind::NonEmpty)?)?;
             }
             "--now" => opts.now_utc = Some(p.value(flag, val, ValueKind::NonEmpty)?),
             "--json" => {
@@ -235,14 +254,14 @@ fn parse_validate(args: &[String]) -> Result<CliAction, ToolError> {
             unknown => {
                 return Err(invalid(format!(
                     "子命令 validate 不支持未知选项: {unknown}"
-                )))
+                )));
             }
         }
     }
     Ok(CliAction::Validate(opts, fmt))
 }
 
-fn parse_impact(args: &[String]) -> Result<CliAction, ToolError> {
+fn parse_impact(args: &[String]) -> Result<CliAction, String> {
     let mut p = ArgParser::new(args);
     let mut opts = ImpactOptions {
         root: default_root(),
@@ -254,6 +273,10 @@ fn parse_impact(args: &[String]) -> Result<CliAction, ToolError> {
 
     while let Some((flag, val)) = p.next_flag()? {
         match flag {
+            "-h" | "--help" => {
+                p.flag(flag, val)?;
+                return Ok(CliAction::Help);
+            }
             "--root" => opts.root = p.path(flag, val)?,
             "--base" => opts.base_ref = Some(p.value(flag, val, ValueKind::GitRef)?),
             "--head" => opts.head_ref = Some(p.value(flag, val, ValueKind::GitRef)?),
@@ -271,7 +294,7 @@ fn parse_impact(args: &[String]) -> Result<CliAction, ToolError> {
     Ok(CliAction::Impact(opts, fmt))
 }
 
-fn parse_release_check(args: &[String]) -> Result<CliAction, ToolError> {
+fn parse_release_check(args: &[String]) -> Result<CliAction, String> {
     let mut p = ArgParser::new(args);
     let mut opts = ReleaseCheckOptions {
         root: default_root(),
@@ -282,6 +305,10 @@ fn parse_release_check(args: &[String]) -> Result<CliAction, ToolError> {
 
     while let Some((flag, val)) = p.next_flag()? {
         match flag {
+            "-h" | "--help" => {
+                p.flag(flag, val)?;
+                return Ok(CliAction::Help);
+            }
             "--root" => opts.root = p.path(flag, val)?,
             "--contracts-dir" => opts.contracts_dir = Some(p.path(flag, val)?),
             "--advisory" => {
@@ -302,34 +329,43 @@ fn parse_release_check(args: &[String]) -> Result<CliAction, ToolError> {
     Ok(CliAction::ReleaseCheck(opts, fmt))
 }
 
-fn validate_value(flag: &str, raw: &str, kind: ValueKind) -> Result<(), ToolError> {
+fn validate_value(flag: &str, raw: &str, kind: ValueKind) -> Result<(), String> {
     match kind {
-        ValueKind::NonEmpty if raw.is_empty() || raw.starts_with('-') => {
-            Err(invalid(format!("选项 {flag} 缺少有效参数值: {raw}")))
+        ValueKind::NonEmpty => {
+            if raw.trim().is_empty() || raw.starts_with('-') {
+                return Err(invalid(format!("选项 {flag} 缺少有效参数值: {raw}")));
+            }
         }
-        ValueKind::GitRef if raw.is_empty() => {
-            Err(invalid(format!("选项 {flag} 缺少有效的 Git 引用值")))
+        ValueKind::GitRef => {
+            if raw.trim().is_empty() {
+                return Err(invalid(format!("选项 {flag} 缺少有效的 Git 引用值")));
+            }
+            if raw.starts_with('-') {
+                return Err(invalid(format!(
+                    "选项 {flag} 参数非法，禁止以 '-' 开头以防参数注入: {raw}"
+                )));
+            }
+            if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                return Err(invalid(format!(
+                    "选项 {flag} 包含非法空白或控制字符: {raw}"
+                )));
+            }
+            if raw.contains("..") || raw.contains("@{") {
+                return Err(invalid(format!(
+                    "选项 {flag} 包含非法引用范围或语法片段: {raw}"
+                )));
+            }
         }
-        ValueKind::GitRef if raw.starts_with('-') => Err(invalid(format!(
-            "选项 {flag} 参数非法，禁止以 '-' 开头以防参数注入: {raw}"
-        ))),
-        ValueKind::GitRef
-            if raw
-                .chars()
-                .any(|ch| ch.is_ascii_whitespace() || ch.is_control()) =>
-        {
-            Err(invalid(format!(
-                "选项 {flag} 包含非法空白或控制字符: {raw}"
-            )))
+        ValueKind::CsvFiles => {
+            if raw.trim().is_empty() || raw.starts_with("--") || matches!(raw, "-h" | "-V") {
+                return Err(invalid(format!("选项 {flag} 缺少有效参数值: {raw}")));
+            }
         }
-        ValueKind::CsvFiles if raw.starts_with("--") || matches!(raw, "-h" | "-V") => {
-            Err(invalid(format!("选项 {flag} 缺少有效参数值: {raw}")))
-        }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
-fn parse_checks_csv(raw: &str) -> Result<Vec<String>, ToolError> {
+fn parse_checks_csv(raw: &str) -> Result<Vec<String>, String> {
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
     for seg in raw.split(',') {
@@ -350,9 +386,9 @@ fn parse_checks_csv(raw: &str) -> Result<Vec<String>, ToolError> {
     Ok(items)
 }
 
-fn parse_files_csv(raw: &str) -> Result<Vec<String>, ToolError> {
+fn parse_files_csv(raw: &str) -> Result<Vec<String>, String> {
     if raw.trim().is_empty() {
-        return Ok(Vec::new());
+        return Err(invalid("选项 --files 不允许为空字符串"));
     }
     let mut files = Vec::new();
     for seg in raw.split(',') {
@@ -390,30 +426,43 @@ fn render_report(report: &ValidationReport, format: OutputFormat) {
     }
 }
 
-fn render_tool_error(err: &ToolError, format: OutputFormat) {
+fn build_tool_error_json(command: &str, err_msg: &str) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        String::from("schema_version"),
+        JsonValue::Int(i64::from(SCHEMA_VERSION)),
+    );
+    map.insert(
+        String::from("checker_version"),
+        JsonValue::str(CHECKER_VERSION),
+    );
+    map.insert(String::from("command"), JsonValue::str(command));
+    map.insert(String::from("status"), JsonValue::str("ERROR"));
+    map.insert(String::from("error"), JsonValue::str(err_msg));
+    map.insert(String::from("findings"), JsonValue::Array(Vec::new()));
+    map.insert(String::from("summary"), JsonValue::obj(BTreeMap::new()));
+    JsonValue::obj(map)
+}
+
+fn render_tool_error(command: &str, err_msg: &str, format: OutputFormat) {
     match format {
         OutputFormat::Json => {
-            let mut map = BTreeMap::new();
-            map.insert(
-                String::from("schema_version"),
-                JsonValue::Int(i64::from(SCHEMA_VERSION)),
-            );
-            map.insert(
-                String::from("checker_version"),
-                JsonValue::str(CHECKER_VERSION),
-            );
-            map.insert(String::from("status"), JsonValue::str("TOOL_ERROR"));
-            map.insert(String::from("error"), JsonValue::str(err.to_string()));
-            write_stdout(&to_json_pretty(&JsonValue::obj(map)));
+            write_stdout(&to_json_pretty(&build_tool_error_json(command, err_msg)));
         }
-        OutputFormat::Human => {
-            let _ = writeln!(io::stderr().lock(), "工具错误: {err}");
-        }
+        OutputFormat::Human => write_stderr(&format!("工具错误: {err_msg}")),
     }
 }
 
 fn write_stdout(text: &str) {
-    let _ = writeln!(io::stdout().lock(), "{text}");
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.write_all(b"\n");
+}
+
+fn write_stderr(text: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.write_all(b"\n");
 }
 
 fn usage_text() -> String {
@@ -426,6 +475,105 @@ fn usage_text() -> String {
   guds-validator impact [--root <dir>] [--base <ref>] [--head <ref>] [--files <csv>] [--json]\n\
   guds-validator release-check [--root <dir>] [--contracts-dir <path>] [--advisory] [--json]\n\
   guds-validator --help | -h | --version | -V\n\n\
-退出码: 0 通过 | 1 内容发现（FAIL / NOT_READY） | 2 工具或参数错误（ToolError）"
+退出码: 0 通过 | 1 内容发现（FAIL / NOT_READY） | 2 工具或参数错误（ERROR）"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_accepts_valid_subcommands_and_help_after_options() -> Result<(), String> {
+        let help_after = parse_cli(&s(&["validate", "--root", ".", "--help"]))?;
+        if !matches!(help_after, CliAction::Help) {
+            return Err(String::from("validate --root . --help 应返回 Help"));
+        }
+
+        let ver = parse_cli(&s(&["--version"]))?;
+        if !matches!(ver, CliAction::Version) {
+            return Err(String::from("--version 应返回 Version"));
+        }
+
+        let val = parse_cli(&s(&[
+            "validate",
+            "--root=.",
+            "--checks=registry,ownership",
+            "--scan-cargo",
+            "--json",
+        ]))?;
+        match val {
+            CliAction::Validate(opts, fmt) => {
+                if opts.checks != ["registry", "ownership"] || !opts.scan_cargo {
+                    return Err(format!("validate 解析结果异常: {opts:?}"));
+                }
+                if fmt != OutputFormat::Json {
+                    return Err(String::from("应解析为 JSON 输出格式"));
+                }
+            }
+            other => return Err(format!("期望 Validate 动作，实际={other:?}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cli_rejects_duplicates_empty_values_and_injections() -> Result<(), String> {
+        let invalid_cases: [&[&str]; 14] = [
+            &[],
+            &["unknown-cmd"],
+            &["validate", "--unknown-flag"],
+            &["validate", "--root", ".", "--root", "."],
+            &["validate", "--json", "--json"],
+            &["validate", "--root", ""],
+            &["validate", "--root", "   "],
+            &["validate", "--checks", ""],
+            &["validate", "--checks", "registry,,ownership"],
+            &["impact", "--files", ""],
+            &["impact", "--files", "a,,b"],
+            &["impact", "--base", "-rf"],
+            &["impact", "--base", "HEAD..main"],
+            &["impact", "--head", "main @{0}"],
+        ];
+        for case in invalid_cases {
+            if parse_cli(&s(case)).is_ok() {
+                return Err(format!("非法参数组合未被拒绝: {case:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn build_tool_error_json_matches_js_envelope_contract() -> Result<(), String> {
+        let doc = build_tool_error_json("validate", "命令行参数非法：测试错误");
+        if doc.get("schema_version").and_then(JsonValue::as_i64) != Some(1) {
+            return Err(String::from("schema_version 必须为 1"));
+        }
+        if doc.get("checker_version").and_then(JsonValue::as_str) != Some(CHECKER_VERSION) {
+            return Err(String::from("checker_version 不匹配"));
+        }
+        if doc.get("command").and_then(JsonValue::as_str) != Some("validate") {
+            return Err(String::from("command 字段不匹配"));
+        }
+        if doc.get("status").and_then(JsonValue::as_str) != Some("ERROR") {
+            return Err(String::from("ToolError status 必须为 ERROR"));
+        }
+        if doc.get("error").and_then(JsonValue::as_str) != Some("命令行参数非法：测试错误")
+        {
+            return Err(String::from("error 字段不匹配"));
+        }
+        let Some(findings) = doc.get("findings").and_then(JsonValue::as_array) else {
+            return Err(String::from("ToolError 必须包含 findings 数组"));
+        };
+        if !findings.is_empty() {
+            return Err(String::from("ToolError findings 必须为空数组"));
+        }
+        if detect_command(&s(&["--json"])) != "cli" {
+            return Err(String::from("缺少子命令时 command 应回退为 cli"));
+        }
+        Ok(())
+    }
 }

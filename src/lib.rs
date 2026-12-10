@@ -1,12 +1,22 @@
-// [INPUT]: 依赖标准库 std::collections、std::fs、std::path 与同 crate 子模块 deps、error、evidence、impact、json、ownership、registry
-// [OUTPUT]: 提供安全文件读取 read_utf8_no_symlink / read_json_file、选项结构体及 run_validate / run_impact / run_release_check 顶层校验入口
-// [POS]: guds-validator 的库根与编排门面，统一解析默认路径、汇总去重发现项并生成确定性 ValidationReport
+// [INPUT]: 依赖标准库 std::collections、std::fs、std::io、std::path 与同 crate 子模块 deps、error、evidence、impact、json、ownership、registry
+// [OUTPUT]: 提供安全限长文件读取 MAX_FILE_BYTES / read_utf8_no_symlink / read_contained_utf8_no_symlink / read_json_file、ALL_VALIDATE_CHECKS、选项结构体及 run_validate / run_impact / run_release_check 顶层校验入口
+// [POS]: guds-validator 的库根与编排门面，统一执行祖先链防软链与目录约束安全读取、解析默认路径、汇总去重发现项并生成确定性 ValidationReport
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! GUDS v1.0.0 独立离线 Rust 治理校验器库入口与统一编排门面。
 
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::dbg_macro
+)]
 
+pub(crate) mod cargo_toml;
 pub mod deps;
 pub mod error;
 pub mod evidence;
@@ -16,42 +26,34 @@ pub mod ownership;
 pub mod registry;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Finding, ToolError, ValidationReport};
 use crate::json::JsonValue;
 
 /// 报告结构 Schema 版本号。
 pub const SCHEMA_VERSION: u32 = 1;
-
 /// 校验器名称与版本号标识。
 pub const CHECKER_VERSION: &str = "guds-validator-rs/0.1.0";
-
-/// 默认 GUDS 契约目录相对路径。
-const DEFAULT_CONTRACTS_DIR: &str = "specs/features/042-global-unified-data-standard/contracts";
-
-/// 默认类型所有权注册表文件名（位于契约目录内）。
-const DEFAULT_OWNERSHIP_FILE_NAME: &str = "type-ownership-registry.json";
-
-/// 兼容回退的类型所有权注册表相对路径。
-const FALLBACK_OWNERSHIP_FILE: &str = "specs/global/guds/registries/type-ownership.json";
-
-/// 默认子仓版本锁文件相对路径。
-const DEFAULT_LOCK_FILE: &str = "crates.lock.json";
-
-/// 默认跨仓依赖边白名单相对路径。
-const DEFAULT_EDGE_ROSTER: &str =
-    "specs/features/040-global-eight-unification-type-storage/contracts/edge-roster.json";
-
+/// 允许读取的单个文本文件最大字节数（16 MiB，防大文件内存耗尽）。
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// `run_validate` 允许的全部校验项名称（固定顺序）。
-const ALL_VALIDATE_CHECKS: [&str; 5] = [
+pub const ALL_VALIDATE_CHECKS: [&str; 5] = [
     "registry",
     "ownership",
     "dependencies",
     "contracts",
     "evidence",
 ];
+
+const DEFAULT_CONTRACTS_DIR: &str = "specs/features/042-global-unified-data-standard/contracts";
+const DEFAULT_OWNERSHIP_FILE_NAME: &str = "type-ownership-registry.json";
+const FALLBACK_OWNERSHIP_FILE: &str = "specs/global/guds/registries/type-ownership.json";
+const DEFAULT_LOCK_FILE: &str = "crates.lock.json";
+const DEFAULT_EDGE_ROSTER: &str =
+    "specs/features/040-global-eight-unification-type-storage/contracts/edge-roster.json";
 
 /// `validate` 子命令执行选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,36 +100,73 @@ pub struct ReleaseCheckOptions {
     pub root: PathBuf,
     /// 可选契约目录路径。
     pub contracts_dir: Option<PathBuf>,
-    /// 是否以只读观测模式运行（未就绪时仍返回 `status = "PASS"` 退出码 `0`）。
+    /// 是否以只读观测模式运行（未就绪时仍以退出码 `0` 结束）。
     pub advisory: bool,
 }
 
-/// 安全读取 UTF-8 普通文本文件：先调用 `fs::symlink_metadata` 拒绝符号链接，再读取普通文件。
+/// 安全读取 UTF-8 普通文本文件：逐段校验从根到目标的完整祖先链，
+/// 拒绝任意层级符号链接（含父目录软链），并限制最大字节数为 [`MAX_FILE_BYTES`]（16 MiB）。
 ///
 /// # Errors
 ///
-/// 当路径不存在、指向符号链接、不是普通文件或内容非合法 UTF-8 时返回 `ToolError::Io`。
+/// 当路径为空、不存在、祖先或目标为符号链接、非普通文件、超出 16 MiB 或非 UTF-8 时返回 `ToolError::Io`。
 pub fn read_utf8_no_symlink(path: &Path) -> Result<String, ToolError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| ToolError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(ToolError::Io {
-            path: path.display().to_string(),
-            detail: String::from("安全策略拒绝读取符号链接文件"),
-        });
+    let abs_path = to_absolute_path(path)?;
+    let meta = verify_no_symlink_chain(&abs_path, path)?;
+    validate_regular_file_meta(&meta, path)?;
+    read_bounded_utf8(&abs_path, path)
+}
+
+/// 在受控基目录 `base` 内安全读取相对路径 `rel` 指向的 UTF-8 普通文本文件：
+/// 拒绝绝对路径、`..`、`.`、空段、反斜杠、NUL 与任意层级符号链接，
+/// 校验规范路径严格位于 `base` 内，并限制最大字节数为 [`MAX_FILE_BYTES`]（16 MiB）。
+///
+/// # Errors
+///
+/// 当 `rel` 非法、`base` 无效、存在符号链接、目标逃逸 `base`、非普通文件、超出 16 MiB 或非 UTF-8 时返回 `ToolError::Io`。
+pub fn read_contained_utf8_no_symlink(base: &Path, rel: &str) -> Result<String, ToolError> {
+    let segments = validate_contained_rel_path(base, rel)?;
+    let abs_base = to_absolute_path(base)?;
+    let base_meta = verify_no_symlink_chain(&abs_base, base)?;
+    if !base_meta.file_type().is_dir() {
+        return Err(io_err(base, "基目录不存在或不是普通目录"));
     }
-    if !meta.file_type().is_file() {
-        return Err(ToolError::Io {
-            path: path.display().to_string(),
-            detail: String::from("目标路径不是普通文件"),
-        });
+    let canonical_base =
+        fs::canonicalize(&abs_base).map_err(|err| io_err(base, err.to_string()))?;
+
+    let mut cur = abs_base;
+    let mut last_meta: Option<fs::Metadata> = None;
+    for seg in segments {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|err| io_err(&cur, err.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(io_err(
+                &cur,
+                format!(
+                    "安全策略拒绝读取符号链接路径（命中软链：{}）",
+                    cur.display()
+                ),
+            ));
+        }
+        last_meta = Some(meta);
     }
-    fs::read_to_string(path).map_err(|err| ToolError::Io {
-        path: path.display().to_string(),
-        detail: err.to_string(),
-    })
+
+    let Some(leaf_meta) = last_meta else {
+        return Err(io_err(base, "受控相对路径不能为空"));
+    };
+    validate_regular_file_meta(&leaf_meta, &cur)?;
+
+    let canonical_target = fs::canonicalize(&cur).map_err(|err| io_err(&cur, err.to_string()))?;
+    if !canonical_target.starts_with(&canonical_base) || canonical_target == canonical_base {
+        return Err(io_err(
+            &cur,
+            format!(
+                "安全策略拒绝路径逃逸：目标未严格位于基目录 {} 内",
+                base.display()
+            ),
+        ));
+    }
+    read_bounded_utf8(&cur, &cur)
 }
 
 /// 安全读取并严格按 RFC 8259 解析 JSON 文件。
@@ -151,13 +190,12 @@ pub fn read_json_file(path: &Path) -> Result<JsonValue, ToolError> {
 pub fn run_validate(opts: &ValidateOptions) -> Result<ValidationReport, ToolError> {
     ensure_root_dir(&opts.root)?;
     let selected = resolve_selected_checks(&opts.checks)?;
-
     let contracts_dir = resolve_contracts_dir(&opts.root, opts.contracts_dir.as_deref());
     let ownership_file =
-        resolve_ownership_file(&opts.root, &contracts_dir, opts.ownership_file.as_deref());
+        resolve_ownership_file(&opts.root, &contracts_dir, opts.ownership_file.as_deref())?;
     let lock_file =
         resolve_optional_from_root(&opts.root, opts.lock_file.as_deref(), DEFAULT_LOCK_FILE);
-    let edge_roster = resolve_edge_roster(&opts.root, opts.edge_roster.as_deref());
+    let edge_roster = resolve_edge_roster(&opts.root, opts.edge_roster.as_deref())?;
     let evidence_file = opts
         .evidence_file
         .as_deref()
@@ -181,14 +219,12 @@ pub fn run_validate(opts: &ValidateOptions) -> Result<ValidationReport, ToolErro
         findings.extend(sub_findings);
         summary.insert(String::from("registry_and_contracts"), sub_summary);
     }
-
     if selected.contains("ownership") {
         let (sub_findings, sub_summary) =
             ownership::check_type_ownership(&opts.root, &ownership_file, &lock_file)?;
         findings.extend(sub_findings);
         summary.insert(String::from("ownership"), sub_summary);
     }
-
     if selected.contains("dependencies") {
         let (sub_findings, sub_summary) = deps::check_dependencies(
             &opts.root,
@@ -199,7 +235,6 @@ pub fn run_validate(opts: &ValidateOptions) -> Result<ValidationReport, ToolErro
         findings.extend(sub_findings);
         summary.insert(String::from("dependencies"), sub_summary);
     }
-
     if selected.contains("evidence") {
         let (sub_findings, sub_summary) = evidence::check_evidence(
             &opts.root,
@@ -215,7 +250,6 @@ pub fn run_validate(opts: &ValidateOptions) -> Result<ValidationReport, ToolErro
     normalize_findings(&mut findings);
     let finding_count = i64::try_from(findings.len()).unwrap_or(i64::MAX);
     summary.insert(String::from("finding_count"), JsonValue::Int(finding_count));
-
     let status = if findings.is_empty() {
         String::from("PASS")
     } else {
@@ -270,9 +304,13 @@ pub fn run_impact(opts: &ImpactOptions) -> Result<ValidationReport, ToolError> {
 pub fn run_release_check(opts: &ReleaseCheckOptions) -> Result<ValidationReport, ToolError> {
     ensure_root_dir(&opts.root)?;
     let contracts_dir = resolve_contracts_dir(&opts.root, opts.contracts_dir.as_deref());
-    let (status, mut findings, summary) =
+    let (status, mut findings, mut summary) =
         registry::check_release_readiness(&opts.root, &contracts_dir, opts.advisory)?;
     normalize_findings(&mut findings);
+    if let JsonValue::Object(ref mut map) = summary {
+        map.entry(String::from("advisory"))
+            .or_insert(JsonValue::Bool(opts.advisory));
+    }
 
     Ok(ValidationReport {
         schema_version: SCHEMA_VERSION,
@@ -284,18 +322,173 @@ pub fn run_release_check(opts: &ReleaseCheckOptions) -> Result<ValidationReport,
     })
 }
 
-/// 校验工作区根目录存在且为普通目录。
-fn ensure_root_dir(root: &Path) -> Result<(), ToolError> {
-    if !root.is_dir() {
-        return Err(ToolError::Io {
-            path: root.display().to_string(),
-            detail: String::from("工作区根目录不存在或不是目录"),
-        });
+fn io_err(path: &Path, detail: impl Into<String>) -> ToolError {
+    ToolError::Io {
+        path: path.display().to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn to_absolute_path(path: &Path) -> Result<PathBuf, ToolError> {
+    if path.as_os_str().is_empty() {
+        return Err(io_err(path, "文件路径不能为空"));
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().map_err(|err| io_err(path, err.to_string()))?;
+        Ok(cwd.join(path))
+    }
+}
+
+/// 逐段检查从根到目标的祖先链：命中任意符号链接立即返回 `ToolError::Io`。
+/// `allow_missing` 为真时遇 `NotFound` 返回 `Ok(None)`，否则报错。
+fn walk_no_symlink_chain(
+    abs_path: &Path,
+    display_path: &Path,
+    allow_missing: bool,
+) -> Result<Option<fs::Metadata>, ToolError> {
+    let mut cur = PathBuf::new();
+    let mut last_meta: Option<fs::Metadata> = None;
+
+    for comp in abs_path.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                cur.push(comp.as_os_str());
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(io_err(
+                                display_path,
+                                format!(
+                                    "安全策略拒绝读取符号链接路径（命中软链：{}）",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                        last_meta = Some(meta);
+                    }
+                    Err(err) if allow_missing && err.kind() == ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(io_err(display_path, err.to_string())),
+                }
+            }
+        }
+    }
+
+    match last_meta {
+        Some(meta) => Ok(Some(meta)),
+        None => match fs::symlink_metadata(abs_path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if allow_missing && err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_err(display_path, err.to_string())),
+        },
+    }
+}
+
+fn verify_no_symlink_chain(
+    abs_path: &Path,
+    display_path: &Path,
+) -> Result<fs::Metadata, ToolError> {
+    walk_no_symlink_chain(abs_path, display_path, false)?
+        .ok_or_else(|| io_err(display_path, "目标路径不存在"))
+}
+
+fn validate_regular_file_meta(meta: &fs::Metadata, display_path: &Path) -> Result<(), ToolError> {
+    if meta.file_type().is_symlink() {
+        return Err(io_err(display_path, "安全策略拒绝读取符号链接文件"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(io_err(display_path, "目标路径不是普通文件"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(io_err(
+            display_path,
+            format!(
+                "文件体积超出安全上限（实际 {} 字节，最大允许 {MAX_FILE_BYTES} 字节）",
+                meta.len()
+            ),
+        ));
     }
     Ok(())
 }
 
-/// 解析待执行的校验项集合；空列表展开为全部 5 项，未知项立即返回 `ToolError::InvalidArg`。
+fn read_bounded_utf8(target: &Path, display_path: &Path) -> Result<String, ToolError> {
+    let file = File::open(target).map_err(|err| io_err(display_path, err.to_string()))?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|err| io_err(display_path, err.to_string()))?;
+    validate_regular_file_meta(&handle_meta, display_path)?;
+
+    let mut buf = Vec::new();
+    file.take(MAX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| io_err(display_path, err.to_string()))?;
+
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+        return Err(io_err(
+            display_path,
+            format!("文件读取字节数超出安全上限（最大允许 {MAX_FILE_BYTES} 字节）"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| io_err(display_path, format!("文件内容非合法 UTF-8：{err}")))
+}
+
+fn validate_contained_rel_path<'a>(base: &Path, rel: &'a str) -> Result<Vec<&'a str>, ToolError> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty() {
+        return Err(io_err(base, "受控相对路径不能为空"));
+    }
+    if rel.contains('\0') {
+        return Err(io_err(base, "受控相对路径禁止包含 NUL 控制字节"));
+    }
+    if rel.contains('\\') {
+        return Err(io_err(base, format!("受控相对路径禁止包含反斜杠：{rel}")));
+    }
+    if rel.starts_with('/')
+        || rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(io_err(base, format!("受控相对路径禁止使用绝对路径：{rel}")));
+    }
+
+    let mut segments = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            return Err(io_err(base, format!("受控相对路径禁止包含空路径段：{rel}")));
+        }
+        if seg == "." || seg == ".." {
+            return Err(io_err(
+                base,
+                format!("受控相对路径禁止包含相对穿越段 \"{seg}\"：{rel}"),
+            ));
+        }
+        segments.push(seg);
+    }
+    Ok(segments)
+}
+
+fn ensure_root_dir(root: &Path) -> Result<(), ToolError> {
+    let abs_root = to_absolute_path(root)?;
+    let meta = verify_no_symlink_chain(&abs_root, root)?;
+    if !meta.file_type().is_dir() {
+        return Err(io_err(root, "工作区根目录不存在或不是目录"));
+    }
+    Ok(())
+}
+
+fn probe_optional_path(candidate: &Path) -> Result<bool, ToolError> {
+    let abs = to_absolute_path(candidate)?;
+    Ok(walk_no_symlink_chain(&abs, candidate, true)?.is_some())
+}
+
 fn resolve_selected_checks(checks: &[String]) -> Result<BTreeSet<&'static str>, ToolError> {
     if checks.is_empty() {
         return Ok(ALL_VALIDATE_CHECKS.into_iter().collect());
@@ -322,7 +515,6 @@ fn resolve_selected_checks(checks: &[String]) -> Result<BTreeSet<&'static str>, 
     Ok(selected)
 }
 
-/// 将相对路径基于工作区根目录归一化，绝对路径保持原样。
 fn resolve_from_root(root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -331,7 +523,6 @@ fn resolve_from_root(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// 解析可选路径参数，未指定时使用根目录下的默认相对路径。
 fn resolve_optional_from_root(root: &Path, explicit: Option<&Path>, default_rel: &str) -> PathBuf {
     match explicit {
         Some(path) => resolve_from_root(root, path),
@@ -339,41 +530,41 @@ fn resolve_optional_from_root(root: &Path, explicit: Option<&Path>, default_rel:
     }
 }
 
-/// 解析契约目录路径。
 fn resolve_contracts_dir(root: &Path, explicit: Option<&Path>) -> PathBuf {
     resolve_optional_from_root(root, explicit, DEFAULT_CONTRACTS_DIR)
 }
 
-/// 解析类型所有权注册表文件路径：优先显式参数，其次契约目录内正本，最后回退全局规范路径。
-fn resolve_ownership_file(root: &Path, contracts_dir: &Path, explicit: Option<&Path>) -> PathBuf {
+fn resolve_ownership_file(
+    root: &Path,
+    contracts_dir: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, ToolError> {
     if let Some(path) = explicit {
-        return resolve_from_root(root, path);
+        return Ok(resolve_from_root(root, path));
     }
     let primary = contracts_dir.join(DEFAULT_OWNERSHIP_FILE_NAME);
-    if primary.exists() {
-        return primary;
+    if probe_optional_path(&primary)? {
+        return Ok(primary);
     }
     let fallback = root.join(FALLBACK_OWNERSHIP_FILE);
-    if fallback.exists() {
-        return fallback;
+    if probe_optional_path(&fallback)? {
+        return Ok(fallback);
     }
-    primary
+    Ok(primary)
 }
 
-/// 解析跨仓边白名单路径：显式传入始终生效，未传时仅在默认文件存在时自动启用。
-fn resolve_edge_roster(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+fn resolve_edge_roster(root: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, ToolError> {
     if let Some(path) = explicit {
-        return Some(resolve_from_root(root, path));
+        return Ok(Some(resolve_from_root(root, path)));
     }
     let candidate = root.join(DEFAULT_EDGE_ROSTER);
-    if candidate.exists() {
-        Some(candidate)
+    if probe_optional_path(&candidate)? {
+        Ok(Some(candidate))
     } else {
-        None
+        Ok(None)
     }
 }
 
-/// 按 `(code, file, path, message)` 确定性排序并去重发现项列表。
 fn normalize_findings(findings: &mut Vec<Finding>) {
     findings.sort_by(|a, b| {
         (&a.code, &a.file, &a.path, &a.message).cmp(&(&b.code, &b.file, &b.path, &b.message))
@@ -383,8 +574,17 @@ fn normalize_findings(findings: &mut Vec<Finding>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeSet;
+    use std::fs::{self, File};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        normalize_findings, probe_optional_path, read_contained_utf8_no_symlink, read_json_file,
+        read_utf8_no_symlink, resolve_selected_checks, MAX_FILE_BYTES,
+    };
+    use crate::error::{Finding, ToolError};
+    use crate::json::JsonValue;
 
     static LIB_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -417,28 +617,102 @@ mod tests {
     fn resolve_selected_checks_rejects_unknown_name() {
         let all = resolve_selected_checks(&[]);
         assert_eq!(all.as_ref().map(BTreeSet::len), Ok(5));
-
         let err = resolve_selected_checks(&[String::from("unknown_check")]);
         assert!(matches!(err, Err(ToolError::InvalidArg(_))));
     }
 
     #[test]
-    fn read_json_file_rejects_symlink_and_parses_regular_file() -> Result<(), String> {
+    fn read_json_file_rejects_leaf_parent_and_dangling_symlinks() -> Result<(), String> {
         let dir = make_temp_dir("symlink")?;
+        let outside = make_temp_dir("outside")?;
         let regular = dir.join("ok.json");
         fs::write(&regular, r#"{"ok": true}"#).map_err(|e| e.to_string())?;
-
         let parsed = read_json_file(&regular).map_err(|e| e.to_string())?;
-        assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
+        if parsed.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            return Err("常规 JSON 文件解析结果应为 ok=true".to_string());
+        }
 
         #[cfg(unix)]
         {
             let link = dir.join("link.json");
             std::os::unix::fs::symlink(&regular, &link).map_err(|e| e.to_string())?;
-            let res = read_utf8_no_symlink(&link);
-            assert!(matches!(res, Err(ToolError::Io { .. })));
+            if !matches!(read_utf8_no_symlink(&link), Err(ToolError::Io { .. })) {
+                return Err("叶软链必须被拒绝".to_string());
+            }
+
+            let out_file = outside.join("secret.json");
+            fs::write(&out_file, r#"{"secret": true}"#).map_err(|e| e.to_string())?;
+            let link_dir = dir.join("linked_dir");
+            std::os::unix::fs::symlink(&outside, &link_dir).map_err(|e| e.to_string())?;
+            if !matches!(
+                read_utf8_no_symlink(&link_dir.join("secret.json")),
+                Err(ToolError::Io { .. })
+            ) {
+                return Err("父目录软链必须被拒绝".to_string());
+            }
+
+            let dangling = dir.join("dangling.json");
+            std::os::unix::fs::symlink(outside.join("nonexistent.json"), &dangling)
+                .map_err(|e| e.to_string())?;
+            if !matches!(probe_optional_path(&dangling), Err(ToolError::Io { .. })) {
+                return Err("悬空软链必须被拒绝".to_string());
+            }
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn read_contained_utf8_enforces_containment_and_rejects_escapes() -> Result<(), String> {
+        let base = make_temp_dir("contained")?;
+        let nested = base.join("crates").join("alpha");
+        fs::create_dir_all(&nested).map_err(|e| e.to_string())?;
+        fs::write(nested.join("Cargo.toml"), "[package]\nname = \"alpha\"\n")
+            .map_err(|e| e.to_string())?;
+
+        let content = read_contained_utf8_no_symlink(&base, "crates/alpha/Cargo.toml")
+            .map_err(|e| e.to_string())?;
+        if !content.contains("alpha") {
+            return Err("应正确读取受控相对路径文件".to_string());
+        }
+
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../outside.txt",
+            "crates/../crates/alpha/Cargo.toml",
+            "./crates/alpha/Cargo.toml",
+            "crates//alpha/Cargo.toml",
+            "crates/alpha/",
+            "crates\\alpha\\Cargo.toml",
+            "crates/alpha\0/Cargo.toml",
+        ] {
+            if !matches!(
+                read_contained_utf8_no_symlink(&base, bad),
+                Err(ToolError::Io { .. })
+            ) {
+                return Err(format!("非法相对路径 {bad:?} 必须被拒绝"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn read_utf8_no_symlink_rejects_oversized_file() -> Result<(), String> {
+        let dir = make_temp_dir("oversized")?;
+        let big_path = dir.join("oversized.json");
+        let file = File::create(&big_path).map_err(|e| e.to_string())?;
+        file.set_len(MAX_FILE_BYTES + 1)
+            .map_err(|e| e.to_string())?;
+        drop(file);
+
+        if !matches!(read_utf8_no_symlink(&big_path), Err(ToolError::Io { .. })) {
+            return Err("超 16 MiB 文件必须被拒绝".to_string());
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

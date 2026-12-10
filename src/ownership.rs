@@ -1,7 +1,7 @@
 //! GUDS 类型唯一所有权校验引擎。
 //!
 //! [INPUT]: 依赖 `crate::error`、`crate::json` 与 `crate::read_json_file`，读取类型所有权注册表与 `crates.lock.json`。
-//! [OUTPUT]: 导出 `check_type_ownership`，校验类型名与所有者声明完备性、零重复所有者及受管仓库与路径一致性。
+//! [OUTPUT]: 导出 `check_type_ownership`，校验类型名与所有者声明完备性、零重复所有者、受管仓库与路径一致性及 AC-17 卫生约束。
 //! [POS]: `guds-validator` 的类型所有权唯一性校验引擎。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -11,10 +11,11 @@ use std::path::Path;
 use crate::error::{Finding, ToolError};
 use crate::json::JsonValue;
 
-/// 校验类型所有权注册表中的所有权唯一性与 `crates.lock.json` 引用一致性。
+/// 校验类型所有权注册表中的所有权唯一性、`crates.lock.json` 引用一致性及 AC-17 卫生约束。
 ///
 /// 兼容对象包裹格式 `{ "entries": [...] }` 与裸数组格式 `[{ "type": ..., "repository": ... }]`，
-/// 对仓库名支持自动去除 `"bytechainx/"` 前缀后进行归一化比对。
+/// 拒绝空条目数组与首尾/纯空白字段，对仓库名支持自动去除 `"bytechainx/"` 与 `"xhyperium/"` 前缀后进行归一化比对，
+/// 并拦截 GitHub Issue 引用（`#\d+`）与 `.local/` 外链路径。
 ///
 /// # Errors
 ///
@@ -31,18 +32,30 @@ pub fn check_type_ownership(
     let file_rel = rel_display(root, ownership_file);
     let mut findings = Vec::new();
 
+    if repo_paths.is_empty() {
+        findings.push(Finding::new(
+            "GUDS.OWNERSHIP.SCHEMA_INVALID",
+            rel_display(root, lock_file),
+            "$.repos",
+            "crates.lock.json 缺少有效的非空 repos/crates 仓库列表",
+        ));
+    }
+
+    scan_ac17_hygiene(&ownership_doc, &file_rel, "$", &mut findings);
+
     let (entries, prefix) = match &ownership_doc {
-        JsonValue::Array(arr) => (arr.as_slice(), ""),
+        JsonValue::Array(arr) => (arr.as_slice(), "$"),
         JsonValue::Object(_) => match ownership_doc.get("entries").and_then(JsonValue::as_array) {
-            Some(arr) => (arr, "entries"),
+            Some(arr) => (arr, "$.entries"),
             None => {
                 findings.push(Finding::new(
                     "GUDS.OWNERSHIP.SCHEMA_INVALID",
                     &file_rel,
-                    "entries",
+                    "$.entries",
                     "类型所有权注册表对象缺少合法的 entries 数组",
                 ));
-                return Ok((findings, build_summary(0, 0, BTreeSet::new(), 1)));
+                let count = findings.len();
+                return Ok((findings, build_summary(0, 0, BTreeSet::new(), count)));
             }
         },
         _ => {
@@ -52,126 +65,343 @@ pub fn check_type_ownership(
                 "$",
                 "类型所有权注册表根节点必须为数组或包含 entries 的对象",
             ));
-            return Ok((findings, build_summary(0, 0, BTreeSet::new(), 1)));
+            let count = findings.len();
+            return Ok((findings, build_summary(0, 0, BTreeSet::new(), count)));
         }
     };
 
-    let mut seen_owners: BTreeMap<String, String> = BTreeMap::new();
-    let mut owner_crates = BTreeSet::new();
+    if entries.is_empty() {
+        findings.push(Finding::new(
+            "GUDS.OWNERSHIP.SCHEMA_INVALID",
+            &file_rel,
+            prefix,
+            "类型所有权注册表条目数组不能为空",
+        ));
+        let count = findings.len();
+        return Ok((findings, build_summary(0, 0, BTreeSet::new(), count)));
+    }
+
+    let mut state = OwnershipState {
+        file_rel: &file_rel,
+        repo_paths: &repo_paths,
+        occurrences: BTreeMap::new(),
+        owner_crates: BTreeSet::new(),
+        findings,
+    };
 
     for (idx, entry) in entries.iter().enumerate() {
-        let item_path = if prefix.is_empty() {
-            format!("[{idx}]")
-        } else {
-            format!("{prefix}[{idx}]")
+        let item_path = format!("{prefix}[{idx}]");
+        validate_entry(&mut state, idx, entry, &item_path);
+    }
+
+    emit_duplicate_findings(&state.occurrences, &file_rel, &mut state.findings);
+
+    let summary = build_summary(
+        entries.len(),
+        state.occurrences.len(),
+        state.owner_crates,
+        state.findings.len(),
+    );
+    Ok((state.findings, summary))
+}
+
+struct TypeOccurrence {
+    index: usize,
+    owner: String,
+    path: String,
+}
+
+struct OwnershipState<'a> {
+    file_rel: &'a str,
+    repo_paths: &'a BTreeMap<String, Option<String>>,
+    occurrences: BTreeMap<String, Vec<TypeOccurrence>>,
+    owner_crates: BTreeSet<String>,
+    findings: Vec<Finding>,
+}
+
+fn validate_entry(state: &mut OwnershipState<'_>, idx: usize, entry: &JsonValue, item_path: &str) {
+    let file_rel = state.file_rel;
+    if entry.as_object().is_none() {
+        state.findings.push(Finding::new(
+            "GUDS.OWNERSHIP.MISSING_TYPE",
+            file_rel,
+            item_path,
+            "类型所有权条目必须为 JSON 对象",
+        ));
+        return;
+    }
+
+    let (type_field, raw_type) = pick_field(entry, "type_name", "type");
+    let type_name = read_strict_trimmed(
+        raw_type,
+        file_rel,
+        &format!("{item_path}.{type_field}"),
+        type_field,
+        &mut state.findings,
+    );
+    if type_name.is_none() {
+        state.findings.push(Finding::new(
+            "GUDS.OWNERSHIP.MISSING_TYPE",
+            file_rel,
+            format!("{item_path}.{type_field}"),
+            "类型所有权条目缺失必需的非空类型名（type_name / type）",
+        ));
+    }
+
+    let (owner_field, raw_owner) = pick_field(entry, "owner_crate", "repository");
+    let owner_str = read_strict_trimmed(
+        raw_owner,
+        file_rel,
+        &format!("{item_path}.{owner_field}"),
+        owner_field,
+        &mut state.findings,
+    );
+
+    let norm_owner = owner_str.map(normalize_repo_name).filter(|s| !s.is_empty());
+
+    if let Some(t_name) = type_name {
+        state
+            .occurrences
+            .entry(t_name.to_string())
+            .or_default()
+            .push(TypeOccurrence {
+                index: idx,
+                owner: norm_owner
+                    .clone()
+                    .unwrap_or_else(|| String::from("<missing>")),
+                path: format!("{item_path}.{type_field}"),
+            });
+    }
+
+    let Some(owner_name) = norm_owner else {
+        let msg = match type_name {
+            Some(t) => format!("类型 {t} 缺失所有者仓名（owner_crate / repository）"),
+            None => "类型所有权条目缺失所有者仓名（owner_crate / repository）".to_string(),
         };
+        state.findings.push(Finding::new(
+            "GUDS.OWNERSHIP.MISSING_OWNER",
+            file_rel,
+            format!("{item_path}.{owner_field}"),
+            msg,
+        ));
+        return;
+    };
 
-        if entry.as_object().is_none() {
-            findings.push(Finding::new(
-                "GUDS.OWNERSHIP.MISSING_TYPE",
-                &file_rel,
-                &item_path,
-                "类型所有权条目必须为 JSON 对象",
-            ));
-            continue;
+    state.owner_crates.insert(owner_name.clone());
+
+    let declared_path = match entry.get("owner_path") {
+        Some(JsonValue::Null) | None => None,
+        Some(raw) => read_strict_trimmed(
+            Some(raw),
+            file_rel,
+            &format!("{item_path}.owner_path"),
+            "owner_path",
+            &mut state.findings,
+        )
+        .map(normalize_rel_path)
+        .filter(|s| !s.is_empty()),
+    };
+
+    if let Some(raw_auth) = entry.get("authority_ref") {
+        if !matches!(raw_auth, JsonValue::Null) {
+            let _ = read_strict_trimmed(
+                Some(raw_auth),
+                file_rel,
+                &format!("{item_path}.authority_ref"),
+                "authority_ref",
+                &mut state.findings,
+            );
         }
+    }
 
-        let type_name = entry
-            .get("type_name")
-            .or_else(|| entry.get("type"))
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        if type_name.is_none() {
-            findings.push(Finding::new(
-                "GUDS.OWNERSHIP.MISSING_TYPE",
-                &file_rel,
-                format!("{item_path}.type_name"),
-                "类型所有权条目缺失必需的类型名（type_name / type）",
+    match state.repo_paths.get(&owner_name) {
+        None => {
+            state.findings.push(Finding::new(
+                "GUDS.OWNERSHIP.MISSING_REPO_REF",
+                file_rel,
+                format!("{item_path}.{owner_field}"),
+                format!("所有者仓 {owner_name} 未在 crates.lock.json 中登记"),
             ));
         }
-
-        let raw_owner = entry
-            .get("owner_crate")
-            .or_else(|| entry.get("repository"))
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let Some(owner_str) = raw_owner else {
-            let msg = match type_name {
-                Some(t) => format!("类型 {t} 缺失所有者仓名（owner_crate / repository）"),
-                None => "类型所有权条目缺失所有者仓名（owner_crate / repository）".to_string(),
-            };
-            findings.push(Finding::new(
-                "GUDS.OWNERSHIP.MISSING_OWNER",
-                &file_rel,
-                format!("{item_path}.owner_crate"),
-                msg,
-            ));
-            continue;
-        };
-
-        let norm_owner = normalize_repo_name(owner_str);
-        owner_crates.insert(norm_owner.clone());
-
-        if let Some(t_name) = type_name {
-            if let Some(prev_owner) = seen_owners.get(t_name) {
-                findings.push(Finding::new(
-                    "GUDS.OWNERSHIP.DUPLICATE_OWNER",
-                    &file_rel,
-                    format!("{item_path}.type_name"),
-                    format!(
-                        "类型 {t_name} 存在重复所有者声明：先前所有者为 {prev_owner}，冲突所有者为 {norm_owner}"
-                    ),
-                ));
-            } else {
-                seen_owners.insert(t_name.to_string(), norm_owner.clone());
-            }
-        }
-
-        let declared_path = entry
-            .get("owner_path")
-            .and_then(JsonValue::as_str)
-            .map(normalize_rel_path)
-            .filter(|s| !s.is_empty());
-
-        match repo_paths.get(&norm_owner) {
-            None => {
-                findings.push(Finding::new(
-                    "GUDS.OWNERSHIP.MISSING_REPO_REF",
-                    &file_rel,
-                    format!("{item_path}.owner_crate"),
-                    format!("所有者仓 {norm_owner} 未在 crates.lock.json 中登记"),
-                ));
-            }
-            Some(expected_opt) => {
-                if let (Some(actual), Some(expected)) =
-                    (declared_path.as_deref(), expected_opt.as_deref())
-                {
-                    if actual != expected {
-                        findings.push(Finding::new(
-                            "GUDS.OWNERSHIP.MISSING_REPO_REF",
-                            &file_rel,
-                            format!("{item_path}.owner_path"),
-                            format!(
-                                "所有者仓 {norm_owner} 的 owner_path（{actual}）与 crates.lock.json 登记路径（{expected}）不符"
-                            ),
-                        ));
-                    }
+        Some(expected_opt) => {
+            if let (Some(actual), Some(expected)) =
+                (declared_path.as_deref(), expected_opt.as_deref())
+            {
+                if actual != expected {
+                    state.findings.push(Finding::new(
+                        "GUDS.OWNERSHIP.MISSING_REPO_REF",
+                        file_rel,
+                        format!("{item_path}.owner_path"),
+                        format!(
+                            "所有者仓 {owner_name} 的 owner_path（{actual}）与 crates.lock.json 登记路径（{expected}）不符"
+                        ),
+                    ));
                 }
             }
         }
     }
+}
 
-    let summary = build_summary(
-        entries.len(),
-        seen_owners.len(),
-        owner_crates,
-        findings.len(),
-    );
-    Ok((findings, summary))
+fn emit_duplicate_findings(
+    occurrences: &BTreeMap<String, Vec<TypeOccurrence>>,
+    file_rel: &str,
+    findings: &mut Vec<Finding>,
+) {
+    for (type_name, occs) in occurrences {
+        if occs.len() <= 1 {
+            continue;
+        }
+        let unique_owners: Vec<&str> = occs
+            .iter()
+            .map(|o| o.owner.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let indices: Vec<String> = occs.iter().map(|o| o.index.to_string()).collect();
+        let msg = if unique_owners.len() > 1 {
+            format!(
+                "类型 {type_name} 存在跨仓重复所有者冲突：{}（条目索引：{}）",
+                unique_owners.join(", "),
+                indices.join(", ")
+            )
+        } else {
+            format!(
+                "类型 {type_name} 在仓 {} 内重复声明 {} 次（条目索引：{}）",
+                unique_owners.first().copied().unwrap_or("<missing>"),
+                occs.len(),
+                indices.join(", ")
+            )
+        };
+        let loc = occs
+            .get(1)
+            .map_or_else(|| String::from("$"), |o| o.path.clone());
+        findings.push(Finding::new(
+            "GUDS.OWNERSHIP.DUPLICATE_OWNER",
+            file_rel,
+            loc,
+            msg,
+        ));
+    }
+}
+
+/// 递归执行 AC-17 卫生检查：拦截 GitHub Issue 编号引用（`#\d+`）与 `.local/` 忽略路径外链。
+fn scan_ac17_hygiene(val: &JsonValue, file_rel: &str, path: &str, findings: &mut Vec<Finding>) {
+    match val {
+        JsonValue::Str(s) => check_hygiene_text(s, file_rel, path, findings),
+        JsonValue::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                scan_ac17_hygiene(item, file_rel, &format!("{path}[{idx}]"), findings);
+            }
+        }
+        JsonValue::Object(map) => {
+            for (k, v) in map {
+                let next = format!("{path}.{k}");
+                check_hygiene_text(k, file_rel, &next, findings);
+                scan_ac17_hygiene(v, file_rel, &next, findings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_hygiene_text(text: &str, file_rel: &str, path: &str, findings: &mut Vec<Finding>) {
+    if let Some(issue_ref) = find_issue_ref(text) {
+        findings.push(Finding::new(
+            "GUDS.HYGIENE.ISSUE_REF",
+            file_rel,
+            path,
+            format!("违反 AC-17 卫生规范：禁止在正式契约中引用 GitHub Issue 号（{issue_ref}）"),
+        ));
+    }
+    if contains_local_ignored_path(text) {
+        findings.push(Finding::new(
+            "GUDS.HYGIENE.IGNORED_PATH",
+            file_rel,
+            path,
+            "违反 AC-17 卫生规范：禁止在正式契约中引用 .local/ 忽略路径",
+        ));
+    }
+}
+
+/// 检测文本中独立的 `#<数字>` GitHub Issue 引用（要求 `#` 前非标识符字符，数字后非标识符字符）。
+fn find_issue_ref(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || !is_word(bytes[i - 1])) {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start && (end == bytes.len() || !is_word(bytes[end])) {
+                return text.get(i..end);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 检测文本是否包含 `.local/` 或 `.local\` 本地忽略目录路径引用。
+fn contains_local_ignored_path(text: &str) -> bool {
+    let norm = text.replace('\\', "/");
+    let bytes = norm.as_bytes();
+    let mut cur = 0;
+    while let Some(off) = norm[cur..].find(".local/") {
+        let pos = cur + off;
+        let boundary = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        if boundary {
+            return true;
+        }
+        cur = pos + 7;
+    }
+    false
+}
+
+fn pick_field<'a>(
+    entry: &'a JsonValue,
+    primary: &'static str,
+    fallback: &'static str,
+) -> (&'static str, Option<&'a JsonValue>) {
+    if let Some(v) = entry.get(primary) {
+        (primary, Some(v))
+    } else if let Some(v) = entry.get(fallback) {
+        (fallback, Some(v))
+    } else {
+        (primary, None)
+    }
+}
+
+/// 严格读取字符串字段：拒绝纯空白，若含首尾空白则上报 `GUDS.OWNERSHIP.SCHEMA_INVALID`。
+fn read_strict_trimmed<'a>(
+    val: Option<&'a JsonValue>,
+    file_rel: &str,
+    path: &str,
+    field: &str,
+    findings: &mut Vec<Finding>,
+) -> Option<&'a str> {
+    let raw = val?.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        findings.push(Finding::new(
+            "GUDS.OWNERSHIP.SCHEMA_INVALID",
+            file_rel,
+            path,
+            format!("字段 {field} 不允许为空串或纯空白"),
+        ));
+        return None;
+    }
+    if raw != trimmed {
+        findings.push(Finding::new(
+            "GUDS.OWNERSHIP.SCHEMA_INVALID",
+            file_rel,
+            path,
+            format!("字段 {field} 不允许包含首尾空白字符"),
+        ));
+    }
+    Some(trimmed)
 }
 
 /// 从 `crates.lock.json` 提取已登记的 `name -> Option<path>` 映射表。
@@ -203,14 +433,14 @@ fn extract_lock_repo_paths(lock_doc: &JsonValue) -> BTreeMap<String, Option<Stri
     map
 }
 
-/// 去除仓库名前导组织前缀 `"bytechainx/"` 并规范化空白。
+/// 去除仓库名前导组织前缀 `"bytechainx/"` 或 `"xhyperium/"` 并规范化空白。
 fn normalize_repo_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    trimmed
+    let stripped = trimmed
         .strip_prefix("bytechainx/")
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string()
+        .or_else(|| trimmed.strip_prefix("xhyperium/"))
+        .unwrap_or(trimmed);
+    stripped.trim().to_string()
 }
 
 /// 将相对路径规范化为不含前导 `./` 与尾部 `/` 的 POSIX 形式。
@@ -262,8 +492,46 @@ mod tests {
 
     #[test]
     fn normalize_repo_and_path_helpers() {
-        assert_eq!(normalize_repo_name("bytechainx/decimalx"), "decimalx");
-        assert_eq!(normalize_repo_name("kernel"), "kernel");
-        assert_eq!(normalize_rel_path("./type/decimalx/"), "type/decimalx");
+        assert_eq!(
+            normalize_repo_name("bytechainx/decimalx"),
+            "decimalx",
+            "应剥离 bytechainx/ 前缀"
+        );
+        assert_eq!(
+            normalize_repo_name("xhyperium/kernel"),
+            "kernel",
+            "应剥离 xhyperium/ 前缀"
+        );
+        assert_eq!(
+            normalize_rel_path("./type/decimalx/"),
+            "type/decimalx",
+            "应规范化相对路径"
+        );
+    }
+
+    #[test]
+    fn ac17_hygiene_detects_issue_refs_and_local_paths() {
+        assert_eq!(
+            find_issue_ref("see #1865 for details"),
+            Some("#1865"),
+            "应检出独立 GitHub Issue 引用"
+        );
+        assert_eq!(
+            find_issue_ref("docs/decisions/DDR-057.md"),
+            None,
+            "正常 DDR 路径不应误报 Issue 引用"
+        );
+        assert!(
+            contains_local_ignored_path(".local/agent-team/report.md"),
+            "应检出前导 .local/ 路径"
+        );
+        assert!(
+            contains_local_ignored_path("see workspace/.local/notes.md"),
+            "应检出嵌套 .local/ 路径"
+        );
+        assert!(
+            !contains_local_ignored_path("docs/decisions/DDR-057.md"),
+            "正常文档路径不应误报 .local/"
+        );
     }
 }
