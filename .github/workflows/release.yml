@@ -48,14 +48,14 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
           EPOCH_RE='^[0-9]+$'
 
           validate_semver() {
             local label="$1"
             local val="$2"
             if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || ! "$val" =~ $SEMVER_RE ]]; then
-              echo "ERROR: ${label} 不是合法严格 SemVer（禁止换行、元字符、+ 与 ..）: ${val}" >&2
+              echo "ERROR: ${label} 不是合法严格 SemVer 2.0.0（禁止纯数字前导零、换行、元字符、+ 与 ..）: ${val}" >&2
               exit 1
             fi
           }
@@ -114,8 +114,9 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install aarch64 cross-linker and QEMU user emulation
@@ -132,6 +133,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          CARGO_NET_OFFLINE: "true"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           set -euo pipefail
@@ -150,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           pkg_args=(
-            --binary "target/${TARGET}/release/guds-validator"
+            --binary "${CARGO_TARGET_DIR:-target}/${TARGET}/release/guds-validator"
             --target "${TARGET}"
             --out-dir "dist/${TARGET}"
             --version "${RELEASE_VERSION}"
@@ -302,7 +304,67 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -s release-dist/SHA256SUMS
+          if [ -L release-dist/SHA256SUMS ] || [ ! -f release-dist/SHA256SUMS ] || [ ! -s release-dist/SHA256SUMS ]; then
+            echo "ERROR: release-dist/SHA256SUMS 不存在、为空或不是普通文件" >&2
+            exit 1
+          fi
+
+          LC_ALL=C awk '
+            {
+              if ($0 !~ /^[0-9a-f]{64}  [A-Za-z0-9._-]+$/) {
+                printf("ERROR: SHA256SUMS 行格式非法: %s\n", $0) > "/dev/stderr"
+                exit 1
+              }
+              fname = substr($0, 67)
+              if (fname == "SHA256SUMS") {
+                printf("ERROR: SHA256SUMS 不允许登记自身: %s\n", fname) > "/dev/stderr"
+                exit 1
+              }
+              if (fname in seen) {
+                printf("ERROR: SHA256SUMS 存在重复文件名条目: %s\n", fname) > "/dev/stderr"
+                exit 1
+              }
+              seen[fname] = 1
+            }
+            END {
+              if (NR == 0) {
+                print "ERROR: SHA256SUMS 不包含任何条目" > "/dev/stderr"
+                exit 1
+              }
+            }
+          ' release-dist/SHA256SUMS
+
+          shopt -s nullglob dotglob
+          all_entries=(release-dist/*)
+          actual_names=()
+          for entry in "${all_entries[@]}"; do
+            base="$(basename -- "${entry}")"
+            if [ -L "${entry}" ] || [ ! -f "${entry}" ]; then
+              echo "ERROR: release-dist 包含非普通文件条目: ${entry}" >&2
+              exit 1
+            fi
+            if [ "${base}" = "SHA256SUMS" ]; then
+              continue
+            fi
+            actual_names+=("${base}")
+          done
+
+          if [ "${#actual_names[@]}" -eq 0 ]; then
+            echo "ERROR: release-dist 不包含任何发布产物文件" >&2
+            exit 1
+          fi
+
+          actual_list="$(printf '%s\n' "${actual_names[@]}" | LC_ALL=C sort)"
+          checksum_list="$(LC_ALL=C awk '{print substr($0, 67)}' release-dist/SHA256SUMS | LC_ALL=C sort)"
+          if [ "${actual_list}" != "${checksum_list}" ]; then
+            echo "ERROR: release-dist 实有文件集合与 SHA256SUMS 条目不严格 1:1 相等" >&2
+            echo "--- actual ---" >&2
+            printf '%s\n' "${actual_list}" >&2
+            echo "--- checksums ---" >&2
+            printf '%s\n' "${checksum_list}" >&2
+            exit 1
+          fi
+
           (
             cd -- release-dist
             sha256sum -c -- SHA256SUMS

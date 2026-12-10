@@ -229,9 +229,9 @@ else
   VERSION="${VERSION#v}"
 fi
 
-SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
 if [[ "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* || ! "$VERSION" =~ $SEMVER_RE ]]; then
-  die "非法语义化版本号（须符合严格 SemVer，禁止 + 构建元数据与 ..）: $VERSION"
+  die "非法语义化版本号（须符合严格 SemVer 2.0.0，禁止纯数字前导零、+ 构建元数据与 ..）: $VERSION"
 fi
 
 EXPECTED_VERSION_OUTPUT="guds-validator-rs/${VERSION}"
@@ -255,8 +255,23 @@ README_PATH="${REPO_ROOT}/README.md"
 [ -f "$README_PATH" ] || die "缺少必需文件 README.md: $README_PATH"
 
 TMP_BASE="${TMPDIR:-/tmp}"
+WORK_DIR=""
+STAGED_OUT_TMPS=()
+
+cleanup() {
+  local tmp_file
+  if [ "${#STAGED_OUT_TMPS[@]}" -gt 0 ]; then
+    for tmp_file in "${STAGED_OUT_TMPS[@]}"; do
+      [ -n "$tmp_file" ] && rm -f -- "$tmp_file"
+    done
+  fi
+  if [ -n "$WORK_DIR" ]; then
+    rm -rf -- "$WORK_DIR"
+  fi
+}
+trap cleanup EXIT
+
 WORK_DIR="$(mktemp -d "${TMP_BASE%/}/guds-validator-pkg.XXXXXX")"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 STAGE_DIR="${WORK_DIR}/stage"
 WORK_OUT_DIR="${WORK_DIR}/out"
@@ -345,16 +360,67 @@ fi
 smoke_help="$(run_target_binary "$UNPACKED_BIN" --help)" || die "解包冒烟 --help 失败"
 [ -n "$smoke_help" ] || die "解包冒烟 --help 输出为空"
 
-# 6) 校验通过后检查目标路径非软链并原子替换落盘
-[ ! -L "$OUT_DIR" ] || die "输出目录不允许为符号链接: $OUT_DIR"
-mkdir -p -- "$OUT_DIR"
-OUT_DIR_ABS="$(cd -- "$OUT_DIR" && pwd -P)"
+# 6) 校验通过后规范化输出目录、校验目标与祖先非软链，再经同分区临时文件原子替换落盘
+if [[ "$OUT_DIR" == *$'\n'* || "$OUT_DIR" == *$'\r'* ]]; then
+  die "输出目录路径不允许包含换行符"
+fi
+
+OUT_DIR_NORM="$OUT_DIR"
+while [ "${#OUT_DIR_NORM}" -gt 1 ] && [[ "$OUT_DIR_NORM" == */ ]]; do
+  OUT_DIR_NORM="${OUT_DIR_NORM%/}"
+done
+
+validate_out_dir_chain() {
+  local cur="$1"
+  local parent=""
+
+  [ ! -L "$cur" ] || die "输出目录不允许为符号链接: $cur"
+  if [ -e "$cur" ] && [ ! -d "$cur" ]; then
+    die "输出目录路径已存在且不是目录: $cur"
+  fi
+
+  while :; do
+    parent="$(dirname -- "$cur")"
+    while [ "${#parent}" -gt 1 ] && [[ "$parent" == */ ]]; do
+      parent="${parent%/}"
+    done
+    if [ "$parent" = "$cur" ] || [ "$parent" = "." ] || [ "$parent" = "/" ]; then
+      break
+    fi
+    [ ! -L "$parent" ] || die "输出目录祖先路径不允许为符号链接: $parent"
+    if [ -e "$parent" ] && [ ! -d "$parent" ]; then
+      die "输出目录祖先路径已存在且不是目录: $parent"
+    fi
+    cur="$parent"
+  done
+}
+
+validate_out_dir_chain "$OUT_DIR_NORM"
+mkdir -p -- "$OUT_DIR_NORM"
+[ ! -L "$OUT_DIR_NORM" ] || die "输出目录不允许为符号链接: $OUT_DIR_NORM"
+[ -d "$OUT_DIR_NORM" ] || die "输出目录不是真实目录: $OUT_DIR_NORM"
+
+OUT_DIR_ABS="$(cd -- "$OUT_DIR_NORM" && pwd -P)"
+[ ! -L "$OUT_DIR_ABS" ] || die "输出目录规范路径不允许为符号链接: $OUT_DIR_ABS"
+[ -d "$OUT_DIR_ABS" ] || die "输出目录规范路径不是真实目录: $OUT_DIR_ABS"
 
 for artifact_name in "$TARBALL_NAME" "$RAW_BIN_NAME" "SHA256SUMS"; do
   dst="${OUT_DIR_ABS}/${artifact_name}"
+  tmp_dst="${OUT_DIR_ABS}/.guds-release-tmp.$$.${artifact_name}"
   [ ! -L "$dst" ] || die "输出目标路径不允许为符号链接: $dst"
   [ ! -d "$dst" ] || die "输出目标路径不允许为已存在目录: $dst"
-  mv -f -- "${WORK_OUT_DIR}/${artifact_name}" "$dst"
+  [ ! -L "$tmp_dst" ] || die "同分区临时路径不允许为符号链接: $tmp_dst"
+  [ ! -e "$tmp_dst" ] || die "同分区临时路径已存在: $tmp_dst"
+  STAGED_OUT_TMPS+=("$tmp_dst")
+  cp -p -- "${WORK_OUT_DIR}/${artifact_name}" "$tmp_dst"
+done
+
+for artifact_name in "$TARBALL_NAME" "$RAW_BIN_NAME" "SHA256SUMS"; do
+  dst="${OUT_DIR_ABS}/${artifact_name}"
+  tmp_dst="${OUT_DIR_ABS}/.guds-release-tmp.$$.${artifact_name}"
+  [ ! -L "$dst" ] || die "输出目标路径不允许为符号链接: $dst"
+  [ ! -d "$dst" ] || die "输出目标路径不允许为已存在目录: $dst"
+  mv -f -- "$tmp_dst" "$dst"
 done
 
 (
