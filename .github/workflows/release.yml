@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "可选版本号覆盖（默认从 Cargo.toml 解析，例如 0.1.0）"
+        description: "可选版本号校验覆盖（必须符合严格 SemVer 且与 Cargo.toml 版本一致，例如 0.1.0）"
         required: false
         type: string
 
@@ -28,12 +28,18 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             cross: false
+            runner: ""
+            qemu_ld_prefix: ""
           - target: aarch64-unknown-linux-gnu
             cross: true
+            runner: qemu-aarch64
+            qemu_ld_prefix: /usr/aarch64-linux-gnu
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Resolve release version and reproducible epoch
         id: meta
@@ -42,6 +48,18 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          EPOCH_RE='^[0-9]+$'
+
+          validate_semver() {
+            local label="$1"
+            local val="$2"
+            if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || ! "$val" =~ $SEMVER_RE ]]; then
+              echo "ERROR: ${label} 不是合法严格 SemVer（禁止换行、元字符、+ 与 ..）: ${val}" >&2
+              exit 1
+            fi
+          }
+
           cargo_version="$(
             awk '
               /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/ { in_pkg = 1; next }
@@ -57,28 +75,46 @@ jobs:
               END { if (!found) exit 1 }
             ' Cargo.toml
           )"
+          validate_semver "Cargo.toml [package].version" "${cargo_version}"
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
+            validate_semver "Tag 版本" "${tag_version}"
             if [[ "${tag_version}" != "${cargo_version}" ]]; then
               echo "ERROR: Tag 版本 (${tag_version}) 与 Cargo.toml 版本 (${cargo_version}) 不一致" >&2
               exit 1
             fi
-            release_version="${tag_version}"
-          elif [[ -n "${INPUT_VERSION}" ]]; then
-            release_version="${INPUT_VERSION#v}"
-          else
-            release_version="${cargo_version}"
           fi
 
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            if [[ "${INPUT_VERSION}" == *$'\n'* || "${INPUT_VERSION}" == *$'\r'* ]]; then
+              echo "ERROR: workflow_dispatch inputs.version 包含非法换行符" >&2
+              exit 1
+            fi
+            input_version="${INPUT_VERSION#v}"
+            validate_semver "workflow_dispatch inputs.version" "${input_version}"
+            if [[ "${input_version}" != "${cargo_version}" ]]; then
+              echo "ERROR: workflow_dispatch inputs.version (${input_version}) 与 Cargo.toml 版本 (${cargo_version}) 不一致" >&2
+              exit 1
+            fi
+          fi
+
+          release_version="${cargo_version}"
+          validate_semver "release_version" "${release_version}"
+
           source_date_epoch="$(git log -1 --format=%ct)"
+          if [[ "${source_date_epoch}" == *$'\n'* || "${source_date_epoch}" == *$'\r'* || ! "${source_date_epoch}" =~ $EPOCH_RE ]]; then
+            echo "ERROR: source_date_epoch 不是合法非负整数: ${source_date_epoch}" >&2
+            exit 1
+          fi
+
           {
-            echo "version=${release_version}"
-            echo "source_date_epoch=${source_date_epoch}"
+            printf 'version=%s\n' "${release_version}"
+            printf 'source_date_epoch=%s\n' "${source_date_epoch}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -90,50 +126,57 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu \
-            qemu-user \
-            qemu-user-binfmt
+            qemu-user
 
       - name: Build release binary
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           set -euo pipefail
           rustc --version
           cargo --version
-          cargo build --locked --release --target "${{ matrix.target }}"
+          cargo build --locked --release --target "${TARGET}"
 
       - name: Package and verify release tarball
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
-          QEMU_LD_PREFIX: ${{ matrix.cross && '/usr/aarch64-linux-gnu' || '' }}
+          QEMU_LD_PREFIX: ${{ matrix.qemu_ld_prefix }}
+          RUNNER_CMD: ${{ matrix.runner }}
         run: |
           set -euo pipefail
-          bash scripts/package-release.sh \
-            --binary "target/${{ matrix.target }}/release/guds-validator" \
-            --target "${{ matrix.target }}" \
-            --out-dir "dist/${{ matrix.target }}" \
-            --version "${{ steps.meta.outputs.version }}"
+          pkg_args=(
+            --binary "target/${TARGET}/release/guds-validator"
+            --target "${TARGET}"
+            --out-dir "dist/${TARGET}"
+            --version "${RELEASE_VERSION}"
+          )
+          if [[ -n "${RUNNER_CMD}" ]]; then
+            pkg_args+=(--runner "${RUNNER_CMD}")
+          fi
+          bash scripts/package-release.sh "${pkg_args[@]}"
 
       - name: Upload target bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bundle-${{ matrix.target }}
           path: dist/${{ matrix.target }}/
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Assemble SHA256SUMS and Publish Release
-    needs: build
+  assemble:
+    name: Assemble and Verify SHA256SUMS
+    needs: [build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    permissions: {}
 
     steps:
       - name: Download target bundle artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: bundle-*
           path: release-stage
@@ -143,7 +186,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-dist
+          rm -rf -- release-dist
+          mkdir -p -- release-dist
           shopt -s nullglob
           bundle_dirs=(release-stage/bundle-*)
           if [ "${#bundle_dirs[@]}" -eq 0 ]; then
@@ -151,36 +195,121 @@ jobs:
             exit 1
           fi
 
+          merged_raw="release-stage/SHA256SUMS.raw"
+          : > "${merged_raw}"
+
           for dir in "${bundle_dirs[@]}"; do
-            test -d "$dir"
-            for f in "$dir"/guds-validator-v*; do
-              test -f "$f"
-              cp -p "$f" "release-dist/$(basename "$f")"
+            if [ ! -d "${dir}" ]; then
+              echo "ERROR: 产物路径不是目录: ${dir}" >&2
+              exit 1
+            fi
+            if [ ! -s "${dir}/SHA256SUMS" ]; then
+              echo "ERROR: 产物目录缺少非空 SHA256SUMS: ${dir}" >&2
+              exit 1
+            fi
+            (
+              cd -- "${dir}"
+              sha256sum -c -- SHA256SUMS
+            )
+            bundle_files=("${dir}"/guds-validator-v*)
+            if [ "${#bundle_files[@]}" -eq 0 ]; then
+              echo "ERROR: 产物目录不包含任何 guds-validator-v* 产物文件: ${dir}" >&2
+              exit 1
+            fi
+            for f in "${bundle_files[@]}"; do
+              if [ -L "${f}" ] || [ ! -f "${f}" ]; then
+                echo "ERROR: 产物条目不是普通文件: ${f}" >&2
+                exit 1
+              fi
+              base="$(basename -- "${f}")"
+              dst="release-dist/${base}"
+              if [ -e "${dst}" ] || [ -L "${dst}" ]; then
+                echo "ERROR: 合并产物发现重复文件名: ${base}" >&2
+                exit 1
+              fi
+              cp -p -- "${f}" "${dst}"
             done
+            cat -- "${dir}/SHA256SUMS" >> "${merged_raw}"
           done
 
-          LC_ALL=C cat release-stage/bundle-*/SHA256SUMS \
-            | LC_ALL=C sort -k2,2 -u \
-            > release-dist/SHA256SUMS
+          LC_ALL=C awk '
+            {
+              if ($0 !~ /^[0-9a-f]{64}  [A-Za-z0-9._-]+$/) {
+                printf("ERROR: SHA256SUMS 行格式非法: %s\n", $0) > "/dev/stderr"
+                exit 1
+              }
+              fname = substr($0, 67)
+              if (fname in seen) {
+                printf("ERROR: SHA256SUMS 存在重复文件名条目: %s\n", fname) > "/dev/stderr"
+                exit 1
+              }
+              seen[fname] = 1
+              print $0
+            }
+          ' "${merged_raw}" | LC_ALL=C sort -k2,2 > release-dist/SHA256SUMS
 
-          test -s release-dist/SHA256SUMS
+          if [ ! -s release-dist/SHA256SUMS ]; then
+            echo "ERROR: 合并后的 release-dist/SHA256SUMS 为空" >&2
+            exit 1
+          fi
+
+          dist_files=(release-dist/guds-validator-v*)
+          if [ "${#dist_files[@]}" -eq 0 ]; then
+            echo "ERROR: release-dist 不包含任何产物文件" >&2
+            exit 1
+          fi
+          actual_list="$(
+            for f in "${dist_files[@]}"; do
+              basename -- "${f}"
+            done | LC_ALL=C sort
+          )"
+          checksum_list="$(LC_ALL=C awk '{print $2}' release-dist/SHA256SUMS | LC_ALL=C sort)"
+          if [ "${actual_list}" != "${checksum_list}" ]; then
+            echo "ERROR: release-dist 实有产物集合与 SHA256SUMS 条目不一致" >&2
+            exit 1
+          fi
+
           (
-            cd release-dist
-            sha256sum -c SHA256SUMS
+            cd -- release-dist
+            sha256sum -c -- SHA256SUMS
           )
-          ls -la release-dist
+          ls -la -- release-dist
 
       - name: Upload merged release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-bundle
           path: release-dist/
           if-no-files-found: error
           retention-days: 14
 
+  publish:
+    name: Publish GitHub Release
+    needs: [assemble]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download merged release bundle artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: release-dist
+
+      - name: Verify downloaded release bundle checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s release-dist/SHA256SUMS
+          (
+            cd -- release-dist
+            sha256sum -c -- SHA256SUMS
+          )
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true

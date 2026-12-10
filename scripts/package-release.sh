@@ -3,21 +3,22 @@ set -euo pipefail
 
 # GUDS Validator 确定性发布打包与自检脚本
 # 用法:
-#   scripts/package-release.sh --binary <path> --target <triple> --out-dir <dir> [--version <ver>]
+#   scripts/package-release.sh --binary <path> --target <triple> --out-dir <dir> [--version <ver>] [--runner <cmd>]
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 usage() {
   cat <<'EOF'
 用法:
-  scripts/package-release.sh --binary <path> --target <triple> --out-dir <dir> [--version <ver>]
+  scripts/package-release.sh --binary <path> --target <triple> --out-dir <dir> [--version <ver>] [--runner <cmd>]
 
 参数:
   --binary <path>    待打包的已编译 guds-validator 可执行文件路径（禁止符号链接）
   --target <triple>  目标三元组（例如 x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu）
   --out-dir <dir>    输出目录（写入 tarball、裸二进制副本与 SHA256SUMS）
   --version <ver>    可选版本号（可省略，缺省从仓根 Cargo.toml 的 [package].version 精确解析）
+  --runner <cmd>     可选跨架构冒烟执行器（例如 qemu-aarch64，通过数组显式调用，无 shell 解析）
   -h, --help         打印帮助并退出
 EOF
 }
@@ -28,7 +29,20 @@ die() {
 }
 
 require_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "缺少必需命令: $1"
+  command -v -- "$1" >/dev/null 2>&1 || die "缺少必需命令: $1"
+}
+
+detect_gnu_tar() {
+  local candidate
+  for candidate in gtar tar; do
+    if command -v -- "$candidate" >/dev/null 2>&1; then
+      if "$candidate" --version 2>/dev/null | grep -Fq 'GNU tar'; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+  done
+  die "需要 GNU tar（优先探测 gtar，其次要求 tar --version 包含 'GNU tar'）；macOS/BSD 请先安装 gnu-tar"
 }
 
 parse_cargo_version() {
@@ -63,6 +77,8 @@ BINARY=""
 TARGET=""
 OUT_DIR=""
 VERSION=""
+RUNNER=""
+RUNNER_SET=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -114,6 +130,19 @@ while [ "$#" -gt 0 ]; do
       VERSION="${1#--version=}"
       shift
       ;;
+    --runner)
+      [ "$#" -ge 2 ] || die "--runner 缺少参数值"
+      [ "$RUNNER_SET" -eq 0 ] || die "--runner 不允许重复指定"
+      RUNNER="$2"
+      RUNNER_SET=1
+      shift 2
+      ;;
+    --runner=*)
+      [ "$RUNNER_SET" -eq 0 ] || die "--runner 不允许重复指定"
+      RUNNER="${1#--runner=}"
+      RUNNER_SET=1
+      shift
+      ;;
     *)
       die "不支持的参数: $1（使用 --help 查看用法）"
       ;;
@@ -124,15 +153,75 @@ done
 [ -n "$TARGET" ] || die "必须提供 --target <triple>"
 [ -n "$OUT_DIR" ] || die "必须提供 --out-dir <dir>"
 
-if [[ ! "$TARGET" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$TARGET" == *..* ]]; then
+TARGET_RE='^[A-Za-z0-9._-]+$'
+if [[ "$TARGET" == *$'\n'* || "$TARGET" == *$'\r'* || ! "$TARGET" =~ $TARGET_RE ]] || [[ "$TARGET" == *..* ]] || [[ "$TARGET" == -* ]]; then
   die "非法 target 三元组: $TARGET"
 fi
 
+RUNNER_ARR=()
+if [ "$RUNNER_SET" -eq 1 ]; then
+  [ -n "$RUNNER" ] || die "--runner 不允许为空"
+  RUNNER_RE='^[A-Za-z0-9._/:@=+-]+( [A-Za-z0-9._/:@=+-]+)*$'
+  if [[ "$RUNNER" == *$'\n'* || "$RUNNER" == *$'\r'* || ! "$RUNNER" =~ $RUNNER_RE ]]; then
+    die "非法 --runner 命令（禁止换行、控制字符与 shell 元字符）: $RUNNER"
+  fi
+  IFS=' ' read -r -a RUNNER_ARR <<< "$RUNNER"
+  [ "${#RUNNER_ARR[@]}" -gt 0 ] || die "--runner 解析结果为空"
+  runner_bin="${RUNNER_ARR[0]}"
+  case "$runner_bin" in
+    -*)
+      die "非法 --runner 可执行文件名称: $runner_bin"
+      ;;
+    */*)
+      [ -f "$runner_bin" ] || die "--runner 可执行文件不存在或不是普通文件: $runner_bin"
+      [ -x "$runner_bin" ] || die "--runner 缺少可执行权限: $runner_bin"
+      ;;
+    *)
+      command -v -- "$runner_bin" >/dev/null 2>&1 || die "找不到 --runner 可执行命令: $runner_bin"
+      ;;
+  esac
+fi
+
+run_target_binary() {
+  if [ "$RUNNER_SET" -eq 1 ]; then
+    "${RUNNER_ARR[@]}" "$@"
+  else
+    "$@"
+  fi
+}
+
 require_cmd awk
-require_cmd tar
+require_cmd grep
 require_cmd gzip
-require_cmd sha256sum
 require_cmd mktemp
+require_cmd sort
+
+TAR_CMD="$(detect_gnu_tar)"
+
+SHA256_MODE=""
+if command -v -- sha256sum >/dev/null 2>&1; then
+  SHA256_MODE="sha256sum"
+elif command -v -- shasum >/dev/null 2>&1; then
+  SHA256_MODE="shasum"
+else
+  die "缺少必需哈希命令: sha256sum 或 shasum"
+fi
+
+sha256_emit() {
+  if [ "$SHA256_MODE" = "sha256sum" ]; then
+    LC_ALL=C sha256sum -- "$@"
+  else
+    LC_ALL=C shasum -a 256 -- "$@"
+  fi
+}
+
+sha256_check() {
+  if [ "$SHA256_MODE" = "sha256sum" ]; then
+    LC_ALL=C sha256sum -c -- "$@"
+  else
+    LC_ALL=C shasum -a 256 -c -- "$@"
+  fi
+}
 
 if [ -z "$VERSION" ]; then
   VERSION="$(parse_cargo_version "${REPO_ROOT}/Cargo.toml")"
@@ -140,75 +229,80 @@ else
   VERSION="${VERSION#v}"
 fi
 
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.+-]+)?$ ]]; then
-  die "非法语义化版本号: $VERSION"
+SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [[ "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* || ! "$VERSION" =~ $SEMVER_RE ]]; then
+  die "非法语义化版本号（须符合严格 SemVer，禁止 + 构建元数据与 ..）: $VERSION"
 fi
 
-# 1) 校验输入二进制：存在、非软链、普通文件、可执行，并实测 --version 包含版本号
-[ -e "$BINARY" ] || die "二进制文件不存在: $BINARY"
+EXPECTED_VERSION_OUTPUT="guds-validator-rs/${VERSION}"
+
+# 1) 校验输入二进制：非软链、存在、普通文件、可执行，并实测 --version 精确匹配
 [ ! -L "$BINARY" ] || die "二进制路径不允许为符号链接: $BINARY"
+[ -e "$BINARY" ] || die "二进制文件不存在: $BINARY"
 [ -f "$BINARY" ] || die "二进制路径不是普通文件: $BINARY"
 [ -x "$BINARY" ] || die "二进制文件缺少可执行权限: $BINARY"
 
-BINARY_ABS="$(cd "$(dirname "$BINARY")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$BINARY")")"
+BINARY_ABS="$(cd -- "$(dirname -- "$BINARY")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$BINARY")")"
 
-version_output="$("$BINARY_ABS" --version)" || die "执行二进制 --version 失败: $BINARY_ABS"
-case "$version_output" in
-  *"$VERSION"*) ;;
-  *)
-    die "二进制 --version 输出不包含预期版本号 ${VERSION}，实际输出: ${version_output}"
-    ;;
-esac
+version_output="$(run_target_binary "$BINARY_ABS" --version)" || die "执行二进制 --version 失败: $BINARY_ABS"
+if [ "$version_output" != "$EXPECTED_VERSION_OUTPUT" ]; then
+  die "二进制 --version 输出与预期不匹配（预期: ${EXPECTED_VERSION_OUTPUT}，实际: ${version_output}）"
+fi
 
 # 2) 校验随包文档与许可证文件
 README_PATH="${REPO_ROOT}/README.md"
 [ ! -L "$README_PATH" ] || die "README.md 不允许为符号链接: $README_PATH"
 [ -f "$README_PATH" ] || die "缺少必需文件 README.md: $README_PATH"
 
-mkdir -p "$OUT_DIR"
-OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd -P)"
-
-WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK_DIR="$(mktemp -d "${TMP_BASE%/}/guds-validator-pkg.XXXXXX")"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 STAGE_DIR="${WORK_DIR}/stage"
+WORK_OUT_DIR="${WORK_DIR}/out"
 SMOKE_DIR="${WORK_DIR}/smoke"
-mkdir -p "$STAGE_DIR" "$SMOKE_DIR"
+mkdir -p -- "$STAGE_DIR" "$WORK_OUT_DIR" "$SMOKE_DIR"
 
-cp "$BINARY_ABS" "${STAGE_DIR}/guds-validator"
-chmod 0755 "${STAGE_DIR}/guds-validator"
+cp -- "$BINARY_ABS" "${STAGE_DIR}/guds-validator"
+chmod 0755 -- "${STAGE_DIR}/guds-validator"
 
-cp "$README_PATH" "${STAGE_DIR}/README.md"
-chmod 0644 "${STAGE_DIR}/README.md"
+cp -- "$README_PATH" "${STAGE_DIR}/README.md"
+chmod 0644 -- "${STAGE_DIR}/README.md"
 
 ARCHIVE_FILES=("README.md" "guds-validator")
 
 for license_name in LICENSE LICENSE-APACHE LICENSE-MIT; do
   license_path="${REPO_ROOT}/${license_name}"
+  if [ -L "$license_path" ]; then
+    die "许可证文件不允许为符号链接: $license_path"
+  fi
   if [ -e "$license_path" ]; then
-    [ ! -L "$license_path" ] || die "许可证文件不允许为符号链接: $license_path"
     [ -f "$license_path" ] || die "许可证路径不是普通文件: $license_path"
-    cp "$license_path" "${STAGE_DIR}/${license_name}"
-    chmod 0644 "${STAGE_DIR}/${license_name}"
+    cp -- "$license_path" "${STAGE_DIR}/${license_name}"
+    chmod 0644 -- "${STAGE_DIR}/${license_name}"
     ARCHIVE_FILES+=("$license_name")
   fi
 done
 
-mapfile -t ARCHIVE_FILES < <(printf '%s\n' "${ARCHIVE_FILES[@]}" | LC_ALL=C sort)
+SORTED_ARCHIVE_FILES=()
+while IFS= read -r archive_item; do
+  [ -n "$archive_item" ] || continue
+  SORTED_ARCHIVE_FILES+=("$archive_item")
+done < <(printf '%s\n' "${ARCHIVE_FILES[@]}" | LC_ALL=C sort)
 
-# 3) 生成确定性 tarball（固定排序、固定 mtime、固定数字属主、gzip -n 剥离时间戳头）
+# 3) 在临时目录内生成确定性 tarball（固定排序、固定 mtime、固定数字属主、gzip -n 剥离时间戳头）
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
-if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+EPOCH_RE='^[0-9]+$'
+if [[ "$SOURCE_DATE_EPOCH" == *$'\n'* || "$SOURCE_DATE_EPOCH" == *$'\r'* || ! "$SOURCE_DATE_EPOCH" =~ $EPOCH_RE ]]; then
   die "SOURCE_DATE_EPOCH 必须为非负整数，实际: $SOURCE_DATE_EPOCH"
 fi
 
 RAW_BIN_NAME="guds-validator-v${VERSION}-${TARGET}"
 TARBALL_NAME="${RAW_BIN_NAME}.tar.gz"
-TARBALL_TMP="${WORK_DIR}/${TARBALL_NAME}"
-TARBALL_PATH="${OUT_DIR_ABS}/${TARBALL_NAME}"
-RAW_BIN_PATH="${OUT_DIR_ABS}/${RAW_BIN_NAME}"
+WORK_TARBALL_PATH="${WORK_OUT_DIR}/${TARBALL_NAME}"
+WORK_RAW_BIN_PATH="${WORK_OUT_DIR}/${RAW_BIN_NAME}"
 
-LC_ALL=C tar \
+LC_ALL=C "$TAR_CMD" \
   --format=gnu \
   --sort=name \
   --mtime="@${SOURCE_DATE_EPOCH}" \
@@ -216,44 +310,58 @@ LC_ALL=C tar \
   --group=0 \
   --numeric-owner \
   -C "$STAGE_DIR" \
-  -cf - "${ARCHIVE_FILES[@]}" \
-  | gzip -n -9 > "$TARBALL_TMP"
+  -cf - -- "${SORTED_ARCHIVE_FILES[@]}" \
+  | gzip -n -9 > "$WORK_TARBALL_PATH"
 
-mv "$TARBALL_TMP" "$TARBALL_PATH"
-cp "$BINARY_ABS" "$RAW_BIN_PATH"
-chmod 0755 "$RAW_BIN_PATH"
+cp -- "$BINARY_ABS" "$WORK_RAW_BIN_PATH"
+chmod 0755 -- "$WORK_RAW_BIN_PATH"
 
-# 4) 生成并校验 SHA256SUMS（包含 tarball 与裸二进制摘要）
+# 4) 在隔离临时目录生成并校验 SHA256SUMS（包含 tarball 与裸二进制摘要）
 (
-  cd "$OUT_DIR_ABS"
-  LC_ALL=C sha256sum "$TARBALL_NAME" "$RAW_BIN_NAME" > SHA256SUMS.tmp
-  mv SHA256SUMS.tmp SHA256SUMS
-  sha256sum -c SHA256SUMS
+  cd -- "$WORK_OUT_DIR"
+  sha256_emit "$TARBALL_NAME" "$RAW_BIN_NAME" > SHA256SUMS
+  sha256_check SHA256SUMS
 )
 
-# 5) 临时目录解包冒烟校验（验证解包二进制哈希一致 + --version / --help）
-tar -xzf "$TARBALL_PATH" -C "$SMOKE_DIR"
+# 5) 临时目录解包冒烟校验（验证解包二进制哈希一致 + --version 精确匹配 + --help）
+"$TAR_CMD" -xzf "$WORK_TARBALL_PATH" -C "$SMOKE_DIR"
 
 UNPACKED_BIN="${SMOKE_DIR}/guds-validator"
 [ ! -L "$UNPACKED_BIN" ] || die "解包后 guds-validator 不应为符号链接"
 [ -f "$UNPACKED_BIN" ] || die "解包后缺少 guds-validator 二进制"
 [ -x "$UNPACKED_BIN" ] || die "解包后 guds-validator 缺少可执行权限"
+[ ! -L "${SMOKE_DIR}/README.md" ] || die "解包后 README.md 不应为符号链接"
 [ -f "${SMOKE_DIR}/README.md" ] || die "解包后缺少 README.md"
 
-raw_sha="$(sha256sum "$RAW_BIN_PATH" | awk '{print $1}')"
-unpacked_sha="$(sha256sum "$UNPACKED_BIN" | awk '{print $1}')"
+raw_sha="$(sha256_emit "$WORK_RAW_BIN_PATH" | awk '{print $1}')"
+unpacked_sha="$(sha256_emit "$UNPACKED_BIN" | awk '{print $1}')"
 [ "$raw_sha" = "$unpacked_sha" ] || die "解包二进制 SHA256 (${unpacked_sha}) 与原始二进制 (${raw_sha}) 不一致"
 
-smoke_version="$("$UNPACKED_BIN" --version)" || die "解包冒烟 --version 失败"
-case "$smoke_version" in
-  *"$VERSION"*) ;;
-  *)
-    die "解包冒烟 --version 输出不包含预期版本号 ${VERSION}，实际输出: ${smoke_version}"
-    ;;
-esac
+smoke_version="$(run_target_binary "$UNPACKED_BIN" --version)" || die "解包冒烟 --version 失败"
+if [ "$smoke_version" != "$EXPECTED_VERSION_OUTPUT" ]; then
+  die "解包冒烟 --version 输出与预期不匹配（预期: ${EXPECTED_VERSION_OUTPUT}，实际: ${smoke_version}）"
+fi
 
-smoke_help="$("$UNPACKED_BIN" --help)" || die "解包冒烟 --help 失败"
+smoke_help="$(run_target_binary "$UNPACKED_BIN" --help)" || die "解包冒烟 --help 失败"
 [ -n "$smoke_help" ] || die "解包冒烟 --help 输出为空"
 
+# 6) 校验通过后检查目标路径非软链并原子替换落盘
+[ ! -L "$OUT_DIR" ] || die "输出目录不允许为符号链接: $OUT_DIR"
+mkdir -p -- "$OUT_DIR"
+OUT_DIR_ABS="$(cd -- "$OUT_DIR" && pwd -P)"
+
+for artifact_name in "$TARBALL_NAME" "$RAW_BIN_NAME" "SHA256SUMS"; do
+  dst="${OUT_DIR_ABS}/${artifact_name}"
+  [ ! -L "$dst" ] || die "输出目标路径不允许为符号链接: $dst"
+  [ ! -d "$dst" ] || die "输出目标路径不允许为已存在目录: $dst"
+  mv -f -- "${WORK_OUT_DIR}/${artifact_name}" "$dst"
+done
+
+(
+  cd -- "$OUT_DIR_ABS"
+  sha256_check SHA256SUMS
+)
+
+TARBALL_PATH="${OUT_DIR_ABS}/${TARBALL_NAME}"
 printf 'package-release PASS: version=%s target=%s tarball=%s checksums=%s\n' \
   "$VERSION" "$TARGET" "$TARBALL_PATH" "${OUT_DIR_ABS}/SHA256SUMS"

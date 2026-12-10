@@ -51,7 +51,7 @@ pub use crate::fs_safe::{read_contained_utf8_no_symlink, read_json_file, read_ut
 /// 报告结构 Schema 版本号。
 pub const SCHEMA_VERSION: u32 = 1;
 /// 校验器名称与版本号标识。
-pub const CHECKER_VERSION: &str = "guds-validator-rs/0.1.0";
+pub const CHECKER_VERSION: &str = concat!("guds-validator-rs/", env!("CARGO_PKG_VERSION"));
 /// 允许读取的单个文本文件最大字节数（16 MiB，防大文件内存耗尽）。
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// `run_validate` 允许的全部校验项名称（固定顺序）。
