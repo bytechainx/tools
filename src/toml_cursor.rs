@@ -1,6 +1,6 @@
 // [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::TVal`、`crate::error::ToolError` 与 `crate::toml_schema::{HeaderKind, TomlSchema}`。
 // [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`err_key`、`Cursor` 及重导出 `HeaderKind`、`TomlSchema`，提供返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析与内联表不可变性校验方法。
-// [POS]: `guds-validator` 的 TOML 词法游标与容器值解析底层，仅由 `crate::cargo_toml` 消费，强制 64 层累计嵌套上限、内联表禁换行/注释/尾随逗号与封口、多行键拒止及 UTF-8 转义边界 fail-closed 安全。
+// [POS]: `guds-validator` 的 TOML 词法游标与容器值解析底层，由 `crate::cargo_toml` 消费并向 `crate::toml_schema` 提供错误构造辅助，强制 64 层累计嵌套上限、内联表禁换行/注释/尾随逗号与封口、多行键拒止及 UTF-8 转义边界 fail-closed 安全。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! Cargo.toml 词法游标与字符串转义解码子模块。

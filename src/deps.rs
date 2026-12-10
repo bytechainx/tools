@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 crate::cargo_toml::parse_cargo_manifest、crate::deps_cargo::{parse_lock_repos, scan_local_cargo_edges}、crate::error、crate::json 与 crate::read_json_file，解析 edge-roster.json（含 forbidden_layers）并汇总本地 Cargo 扫描边
-// [OUTPUT]: 导出 parse_cargo_deps_strict、parse_cargo_deps、detect_cycles 与 check_dependencies，校验节点引用、禁止层/边、白名单越权边与全部简单依赖环
+// [OUTPUT]: 导出 parse_cargo_deps_strict、parse_cargo_deps、detect_cycles、check_dependencies 及 crate 内部项 EdgeRoster、norm_field（供 crate::deps_cargo 复用），校验节点引用、禁止层/边、白名单越权边与全部简单依赖环
 // [POS]: guds-validator 的依赖图合规与循环依赖阻断核心引擎，委托 crate::deps_cargo 执行 crates.lock.json 仓库解析与本地 Cargo.toml 扫描
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
