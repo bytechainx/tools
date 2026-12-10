@@ -85,10 +85,11 @@ pub(crate) fn parse_rfc3339_ns(ts: &str) -> Option<i128> {
             if !ch.is_ascii_digit() {
                 break;
             }
-            if scale > 0 {
-                nanos += i128::from(ch - b'0') * scale;
-                scale /= 10;
+            if scale == 0 {
+                return None;
             }
+            nanos += i128::from(ch - b'0') * scale;
+            scale /= 10;
             pos += 1;
         }
         if pos == frac_start {
@@ -166,6 +167,11 @@ mod tests {
             "UNIX 纪元原点必须解析为 0 ns"
         );
         assert_eq!(
+            parse_rfc3339_ns("1970-01-01T00:00:00.123456789Z"),
+            Some(123_456_789),
+            "9 位纳秒小数秒应精确解析"
+        );
+        assert_eq!(
             parse_rfc3339_ns("2026-12-10T00:00:00Z"),
             parse_rfc3339_ns("2026-12-10T00:00:00.000Z"),
             "同 UTC 时刻应相等"
@@ -205,6 +211,7 @@ mod tests {
             "2026-12-10",
             "2026-12-10T00:00:00",
             "2026-12-10T00:00:00.Z",
+            "2026-12-10T00:00:00.1234567890Z",
             "2026-13-01T00:00:00Z",
             "2026-12-10T24:00:00Z",
             "2026-12-10T00:00:00+24:00",

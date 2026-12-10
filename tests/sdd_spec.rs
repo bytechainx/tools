@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue` 与 `std::fs`
-// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 8 项规范/对抗回归的 SDD 规格不变量测试套件
+// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 9 项规范/对抗回归的 SDD 规格不变量测试套件
 // [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 SDD 规格验证测试，锁定需求规格与实现行为同构
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -675,4 +675,105 @@ fn sdd_reg_iter4_parity_cargo_release_evidence_and_impact() -> Result<(), String
         return Err(format!("已登记两段 macro_data 不应全量回退: {md_ok:?}"));
     }
     expect_array_contains(&md_ok, "affected_subrepos", "macro_data")
+}
+
+/// 回归 9（Iter 5 对齐）：锁定 `projection-manifest` 空/null 回退 `contract_digest`、`exclude=["."]` 与 257 不存在成员 exit 2、以及 RFC 3339 10 位小数秒拒止。
+#[test]
+fn sdd_reg_iter5_parity_manifest_fallback_ws_limits_and_frac_seconds() -> Result<(), String> {
+    let ws = TempWorkspace::new("sdd-reg-iter5-parity")?;
+    let run_ev = |ev: &str, now: &str, code: i32| {
+        ws.json(
+            "validate",
+            &[
+                "--checks",
+                "evidence",
+                "--require-evidence",
+                "--evidence-file",
+                ev,
+                "--now",
+                now,
+            ],
+            code,
+        )
+    };
+
+    // 1. source_contract_digest 为 null 或 "" 时回退到 contract_digest。
+    let d = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1";
+    let mk = |cd: &str| {
+        format!(
+            "{{\"schema\":\"ci-check-evidence/v1\",\"check_id\":\"guds-contracts-check\",\"result\":\"PASS\",\"exit_code\":0,\"commit_sha\":\"{VALID_COMMIT_SHA}\",\"started_at\":\"2026-12-08T00:00:00Z\",\"finished_at\":\"2026-12-08T00:00:02Z\",\"expires_at\":\"2099-12-31T23:59:59Z\",\"summary\":{{\"guds_freshness_status\":\"FRESH\",\"valid_until\":\"2099-12-31T23:59:59Z\",\"contract_digest\":\"{cd}\"}}}}"
+        )
+    };
+    let ok_ev = ws.write_rel("ev-fb-ok.json", &mk(&format!("sha256:{d}")))?;
+    let bad_ev = ws.write_rel(
+        "ev-fb-bad.json",
+        &mk("sha256:0000000000000000000000000000000000000000000000000000000000000001"),
+    )?;
+    for src_val in ["null", "\"\""] {
+        let m = format!(
+            "{{\"schema_version\":1,\"source_contract_digest\":{src_val},\"contract_digest\":\"sha256:{d}\",\"projections\":[]}}"
+        );
+        ws.write_contract("projection-manifest.json", &m)?;
+        expect_str(
+            &run_ev(&ok_ev, "2026-12-10T00:00:00Z", 0)?,
+            "status",
+            "PASS",
+        )?;
+        expect_finding(
+            &run_ev(&bad_ev, "2026-12-10T00:00:00Z", 1)?,
+            "GUDS.EVIDENCE.STALE",
+        )?;
+    }
+
+    // 2. exclude=["."], members=[""] / ["./"], 及 257 不存在成员均 exit 2；256 放行。
+    let join_m = |n: usize| {
+        (0..n)
+            .map(|i| format!("\"m{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    ws.write_rel(
+        "type/kernel/Cargo.toml",
+        &format!("[workspace]\nmembers = [{}]\n", join_m(256)),
+    )?;
+    expect_str(
+        &ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 0)?,
+        "status",
+        "PASS",
+    )?;
+    for body in [
+        "[workspace]\nmembers = [\"crates/sub\"]\nexclude = [\".\"]\n".to_string(),
+        "[workspace]\nmembers = [\"\"]\n".to_string(),
+        "[workspace]\nmembers = [\"./\"]\n".to_string(),
+        format!("[workspace]\nmembers = [{}]\n", join_m(257)),
+    ] {
+        ws.write_rel("type/kernel/Cargo.toml", &body)?;
+        let err_doc = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 2)?;
+        expect_tool_error_envelope(&err_doc, Some("validate"))?;
+    }
+
+    // 3. RFC 3339 10 位小数秒拒止（证据 exit 1 / --now exit 2），9 位放行。
+    ws.write_contract(
+        "projection-manifest.json",
+        r#"{"schema_version":1,"projections":[]}"#,
+    )?;
+    let ev9 = ws.write_rel(
+        "ev-frac-9.json",
+        &build_evidence("PASS", 0, "2099-12-31T23:59:59.123456789Z", "FRESH"),
+    )?;
+    expect_str(
+        &run_ev(&ev9, "2026-12-10T00:00:00.123456789Z", 0)?,
+        "status",
+        "PASS",
+    )?;
+    let ev10 = ws.write_rel(
+        "ev-frac-10.json",
+        &build_evidence("PASS", 0, "2099-12-31T23:59:59.1234567890Z", "FRESH"),
+    )?;
+    expect_finding(
+        &run_ev(&ev10, "2026-12-10T00:00:00Z", 1)?,
+        "GUDS.EVIDENCE.INVALID",
+    )?;
+    let bad_now = run_ev(&ev9, "2026-12-10T00:00:00.1234567890Z", 2)?;
+    expect_tool_error_envelope(&bad_now, Some("validate"))
 }

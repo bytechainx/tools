@@ -182,12 +182,8 @@ fn load_manifest_contract_digest(contracts_dir: &Path) -> Result<Option<String>,
         return Ok(None);
     }
     let doc = crate::read_json_file(&manifest_path)?;
-    Ok(doc
-        .get("source_contract_digest")
-        .or_else(|| doc.get("contract_digest"))
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    Ok(non_empty_str(doc.get("source_contract_digest"))
+        .or_else(|| non_empty_str(doc.get("contract_digest")))
         .map(ToString::to_string))
 }
 

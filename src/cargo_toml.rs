@@ -415,10 +415,14 @@ pub(crate) fn resolve_cargo_rel_no_symlink(
 }
 
 /// 校验 `[workspace].members` 与 `[workspace].exclude` 的相对路径模式（与 JS 语义对齐）。
-/// 禁止空路径、控制字符、前导 `./`、尾 `/`、空段/`.`/`..`、`?`/`[`/`]`、`**` 及非末段 `*`。
-fn validate_workspace_pattern(repo: &str, raw: &str) -> Result<Vec<String>, ToolError> {
+/// 禁止空路径、控制字符、前导 `./`、尾 `/`、空段/`.`/`..`、`?`/`[`/`]`、`**` 及非末段 `*`（仅 `members` 允许跳过精确 `"."`）。
+fn validate_workspace_pattern(
+    repo: &str,
+    raw: &str,
+    allow_dot: bool,
+) -> Result<Vec<String>, ToolError> {
     let t = raw.trim();
-    if t == "." {
+    if allow_dot && t == "." {
         return Ok(Vec::new());
     }
     if t.is_empty()
@@ -454,16 +458,23 @@ pub(crate) fn expand_workspace_members(
 ) -> Result<Vec<String>, ToolError> {
     let mut exclude_patterns = Vec::new();
     for raw_ex in exclude {
-        let segs = validate_workspace_pattern(repo, raw_ex)?;
-        if !segs.is_empty() {
-            exclude_patterns.push(segs);
-        }
+        exclude_patterns.push(validate_workspace_pattern(repo, raw_ex, false)?);
     }
-    let mut expanded = BTreeSet::new();
+    let (mut counted, mut expanded) = (BTreeSet::new(), BTreeSet::new());
     for raw in members {
-        let segs = validate_workspace_pattern(repo, raw)?;
+        let segs = validate_workspace_pattern(repo, raw, true)?;
         if segs.is_empty() {
             continue;
+        }
+        if !segs.last().is_some_and(|s| s.contains('*')) {
+            let cand = format!("{repo_rel}/{}", segs.join("/"));
+            if is_excluded_member(repo_rel, &cand, &exclude_patterns, true) {
+                continue;
+            }
+            counted.insert(cand);
+            if counted.len() > MAX_WORKSPACE_MEMBERS {
+                return Err(fanout_err(repo, repo_rel));
+            }
         }
         let last_idx = segs.len().saturating_sub(1);
         let mut current = vec![repo_rel.to_string()];
@@ -482,10 +493,11 @@ pub(crate) fn expand_workspace_members(
         }
         for dir in current {
             if dir != repo_rel && !is_excluded_member(repo_rel, &dir, &exclude_patterns, true) {
-                expanded.insert(dir);
-                if expanded.len() > MAX_WORKSPACE_MEMBERS {
+                counted.insert(dir.clone());
+                if counted.len() > MAX_WORKSPACE_MEMBERS {
                     return Err(fanout_err(repo, repo_rel));
                 }
+                expanded.insert(dir);
             }
         }
     }
