@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 crate::cargo_toml、crate::error、crate::json、crate::read_json_file 与 crate::read_contained_utf8_no_symlink，解析 crates.lock.json、edge-roster.json（含 forbidden_layers）与子仓根/工作区成员 Cargo.toml
-// [OUTPUT]: 导出 parse_cargo_deps、detect_cycles 与 check_dependencies，校验节点引用、禁止层/边、白名单越权边、跨仓包名冲突并检测全部简单依赖环
+// [OUTPUT]: 导出 parse_cargo_deps_strict、parse_cargo_deps、detect_cycles 与 check_dependencies，校验节点引用、禁止层/边、白名单越权边、跨仓包名冲突并检测全部简单依赖环
 // [POS]: guds-validator 的依赖图合规与循环依赖阻断核心引擎
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -22,13 +22,21 @@ const F008_BASELINE: &[(&str, &str)] = &[("decimalx", "kernel"), ("domainx", "de
 /// FL-01 基础设施层禁连基础类型层的默认诊断说明。
 const FL01_REASON: &str = "FL-01 infra 层严禁依赖 type 层";
 
+/// 严格扫描 `Cargo.toml` 文本，提取全部去重后的真实依赖包名（`package = "..."` 替换本地别名）。
+///
+/// # Errors
+///
+/// 当 `Cargo.toml` 含非法语法、重复键、重开标准表头、内联表非法扩展、多行键名、
+/// 非法转义或嵌套深度超限时返回 [`ToolError::Parse`]。
+pub fn parse_cargo_deps_strict(toml_text: &str) -> Result<Vec<String>, ToolError> {
+    let manifest = parse_cargo_manifest(toml_text)?;
+    let set: BTreeSet<String> = manifest.deps.into_iter().map(|d| d.pkg).collect();
+    Ok(set.into_iter().collect())
+}
+
 /// 轻量扫描 `Cargo.toml` 文本，提取全部真实依赖包名（`package = "..."` 替换本地别名）。
 pub fn parse_cargo_deps(toml_text: &str) -> Vec<String> {
-    let Ok(m) = parse_cargo_manifest(toml_text) else {
-        return Vec::new();
-    };
-    let set: BTreeSet<String> = m.deps.into_iter().map(|d| d.pkg).collect();
-    set.into_iter().collect()
+    parse_cargo_deps_strict(toml_text).unwrap_or_default()
 }
 
 /// 基于显式栈 DFS（Johnson 阻塞剪枝）检测有向邻接表中的全部简单循环。

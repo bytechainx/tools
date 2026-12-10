@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `crate::impact_graph`、`crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_contained_utf8_no_symlink`、`crate::ALL_VALIDATE_CHECKS` 与 `std::process::Command`，接收显式变更文件列表或 Git diff 引用范围。
-// [OUTPUT]: 导出 `analyze_impact`，结合 `crates.lock.json` 与 `impact_graph` 反向传递闭包输出受影响的 GUDS 检查项、子仓、Gate 与是否触发全量回退。
+// [OUTPUT]: 导出 `analyze_impact`，结合 `crates.lock.json` 与 `impact_graph` 反向传递闭包输出受影响的 GUDS 检查项、子仓、Gate、是否触发全量回退以及 `fallback_reasons` / `fallback_reasons_count`。
 // [POS]: `guds-validator` 的精准路径映射、Git 差异采集与未知路径 fail-closed 影响分析主入口。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -132,8 +132,12 @@ pub fn analyze_impact(
 
     if !normalized_map.is_empty()
         && !state.fallback_full
-        && expand_reverse_impact(root, &lock_index.known_names, &mut state.subrepos)?
-            == ReverseImpactOutcome::FallbackFull
+        && expand_reverse_impact(
+            root,
+            &lock_index.known_names,
+            &mut state.subrepos,
+            &mut state.fallback_reasons,
+        )? == ReverseImpactOutcome::FallbackFull
     {
         state.fallback_full = true;
     }
@@ -168,6 +172,7 @@ fn build_impact_summary(
     let subrepos: Vec<String> = state.subrepos.into_iter().collect();
     let gates: Vec<String> = state.gates.into_iter().collect();
     let unknown: Vec<String> = state.unknown_files.into_iter().collect();
+    let reasons: Vec<String> = state.fallback_reasons.into_iter().collect();
     JsonValue::Object(BTreeMap::from([
         (
             "base_ref".into(),
@@ -183,6 +188,7 @@ fn build_impact_summary(
         ("affected_subrepos_count".into(), to_i(subrepos.len())),
         ("affected_gates_count".into(), to_i(gates.len())),
         ("unknown_files_count".into(), to_i(unknown.len())),
+        ("fallback_reasons_count".into(), to_i(reasons.len())),
         ("finding_count".into(), JsonValue::Int(0)),
         ("changed_files".into(), to_arr(changed)),
         ("matched_rules".into(), to_arr(rules)),
@@ -190,6 +196,7 @@ fn build_impact_summary(
         ("affected_subrepos".into(), to_arr(subrepos)),
         ("affected_gates".into(), to_arr(gates)),
         ("fallback_full".into(), JsonValue::Bool(state.fallback_full)),
+        ("fallback_reasons".into(), to_arr(reasons)),
         ("unknown_files".into(), to_arr(unknown)),
     ]))
 }
@@ -207,6 +214,7 @@ struct ImpactState<'a> {
     subrepos: BTreeSet<String>,
     gates: BTreeSet<String>,
     unknown_files: BTreeSet<String>,
+    fallback_reasons: BTreeSet<String>,
     fallback_full: bool,
 }
 
@@ -219,6 +227,7 @@ impl<'a> ImpactState<'a> {
             subrepos: BTreeSet::new(),
             gates: BTreeSet::new(),
             unknown_files: BTreeSet::new(),
+            fallback_reasons: BTreeSet::new(),
             fallback_full: false,
         }
     }
@@ -233,6 +242,8 @@ impl<'a> ImpactState<'a> {
     fn record_unknown(&mut self, file: &str) {
         self.unknown_files.insert(file.to_string());
         self.matched_rules.insert("unknown-path-fail-closed".into());
+        self.fallback_reasons
+            .insert("存在未映射或非法变更路径（fail-closed）".into());
         self.fallback_full = true;
     }
 }
@@ -258,6 +269,9 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
         state
             .matched_rules
             .insert("workspace-tooling-or-lock".into());
+        state
+            .fallback_reasons
+            .insert("命中控制面全量回退规则：workspace-tooling-or-lock".into());
         state.fallback_full = true;
     } else if let Some(crate_name) = extract_second_segment(file, "type/") {
         if let Some(reg) = lookup_registered_repo(state.known_lock_repos, "type", crate_name) {
@@ -614,6 +628,14 @@ mod tests {
                     Some(true),
                     "不安全路径 {path} 须 fallback_full=true"
                 );
+                assert!(
+                    summary
+                        .get("fallback_reasons_count")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0)
+                        >= 1,
+                    "不安全路径 {path} 须记录非空 fallback_reasons"
+                );
                 assert_eq!(
                     summary
                         .get("affected_checks")
@@ -675,6 +697,7 @@ mod tests {
             r#"{"schema_version":1,"repos":[{"name":"evil","path":"../escape"}]}"#,
         )
         .map_err(|e| e.to_string())?;
+        let err = |e: ToolError| e.to_string();
         let bad_lock = analyze_impact(
             &guard.0,
             None,
@@ -687,12 +710,11 @@ mod tests {
             None,
             Some(&[String::from("type/temporal/src/lib.rs")]),
         );
-        if !matches!(bad_lock, Err(ToolError::InvalidArg(_))) {
-            return Err(format!("越界 lock path 须抛 InvalidArg，实际={bad_lock:?}"));
-        }
-        if !matches!(mutex_err, Err(ToolError::InvalidArg(_))) {
+        if !matches!(bad_lock, Err(ToolError::InvalidArg(_)))
+            || !matches!(mutex_err, Err(ToolError::InvalidArg(_)))
+        {
             return Err(format!(
-                "files 与 base 互斥须抛 InvalidArg，实际={mutex_err:?}"
+                "越界 lock 或互斥参数须抛 InvalidArg：{bad_lock:?} / {mutex_err:?}"
             ));
         }
         std::fs::write(
@@ -706,19 +728,25 @@ mod tests {
             None,
             Some(&[String::from("type/kernel/src/lib.rs")]),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(err)?;
+        let missing_sub: Vec<&str> = missing_roster
+            .get("affected_subrepos")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
+            .unwrap_or_default();
         if missing_roster
             .get("fallback_full")
             .and_then(JsonValue::as_bool)
             != Some(true)
+            || missing_sub != ["*"]
             || missing_roster
-                .get("affected_subrepos")
-                .and_then(JsonValue::as_array)
-                .map(|a| a.iter().filter_map(JsonValue::as_str).collect::<Vec<_>>())
-                != Some(vec!["*"])
+                .get("fallback_reasons_count")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0)
+                < 1
         {
             return Err(format!(
-                "缺失 edge-roster.json 且命中子仓须触发 fallback_full=true 与 [*]，实际={missing_roster:?}"
+                "缺失 edge-roster.json 须触发全量回退与原因：{missing_roster:?}"
             ));
         }
         let (_, summary) = analyze_impact(
@@ -727,7 +755,7 @@ mod tests {
             None,
             Some(&[String::from("crates.lock.json")]),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(err)?;
         let checks: Vec<&str> = summary
             .get("affected_checks")
             .and_then(JsonValue::as_array)
@@ -741,8 +769,15 @@ mod tests {
                 "ownership",
                 "registry",
             ]
+            || summary
+                .get("fallback_reasons_count")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0)
+                < 1
         {
-            return Err(format!("affected_checks 必须严格按码点序输出：{checks:?}"));
+            return Err(format!(
+                "affected_checks 须按码点序输出且含回退原因：{checks:?}"
+            ));
         }
         Ok(())
     }

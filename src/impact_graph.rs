@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `crate::deps::detect_cycles`、`crate::error::ToolError`、`crate::json::{parse_json, JsonValue}`、`crate::probe_optional_path` 与 `crate::read_contained_utf8_no_symlink`，解析工作区 `edge-roster.json` 与受管仓集合。
-// [OUTPUT]: 提供 `DepGraph`、`ReverseImpactOutcome`、`norm_repo_name`、`extract_roster_graph` 与 `expand_reverse_impact`，在 `type-unification-edges/v1` 下自动注入 Feature 008 基线边并执行反向 BFS 闭包展开与缺名册/畸形名册/环/未登记节点 fail-closed 判定。
+// [OUTPUT]: 提供 `DepGraph`、`ReverseImpactOutcome`、`norm_repo_name`、`extract_roster_graph` 与 `expand_reverse_impact`，在 `type-unification-edges/v1` 下自动注入 Feature 008 基线边并执行反向 BFS 闭包展开，同时在缺名册/畸形名册/环/未登记节点 fail-closed 回退时写入 `fallback_reasons`。
 // [POS]: `src/impact.rs` 的依赖图提取与反向传递闭包子模块，与工作区 JS `guds-impact.mjs` 保持边语义、畸形名册校验与基线边完全同构。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -52,6 +52,7 @@ pub(crate) fn norm_repo_name(raw: &str) -> String {
 }
 
 /// 加载 `edge-roster.json` 构建依赖图并校验登记节点与无环性，随后沿反向邻接表 BFS 展开直接与传递下游受影响子仓。
+/// 触发全量回退时向 `fallback_reasons` 写入可诊断的简体中文原因。
 ///
 /// # Errors
 ///
@@ -60,10 +61,14 @@ pub(crate) fn expand_reverse_impact(
     root: &Path,
     known_names: &BTreeSet<String>,
     subrepos: &mut BTreeSet<String>,
+    fallback_reasons: &mut BTreeSet<String>,
 ) -> Result<ReverseImpactOutcome, ToolError> {
     let roster_path = root.join(DEFAULT_EDGE_ROSTER_REL);
     if !crate::probe_optional_path(&roster_path)? {
         if !subrepos.is_empty() && !subrepos.contains("*") {
+            fallback_reasons.insert(format!(
+                "缺少依赖图契约 {DEFAULT_EDGE_ROSTER_REL}，无法计算子仓反向传递闭包（fail-closed）"
+            ));
             return Ok(ReverseImpactOutcome::FallbackFull);
         }
         return Ok(ReverseImpactOutcome::Expanded);
@@ -74,15 +79,39 @@ pub(crate) fn expand_reverse_impact(
         detail,
     })?;
     if doc.as_object().is_none() {
+        fallback_reasons.insert(String::from("edge-roster.json 必须为 JSON 对象"));
         return Ok(ReverseImpactOutcome::FallbackFull);
     }
     let Some((adj, rev)) = extract_roster_graph(&doc) else {
+        fallback_reasons.insert(String::from(
+            "edge-roster.json 缺少合法边数组或包含畸形边条目（fail-closed）",
+        ));
         return Ok(ReverseImpactOutcome::FallbackFull);
     };
-    let has_unknown_node = adj.iter().any(|(from, tos)| {
-        !known_names.contains(from) || tos.iter().any(|to| !known_names.contains(to))
-    });
-    if has_unknown_node || !crate::deps::detect_cycles(&adj).is_empty() {
+    let mut missing_nodes = BTreeSet::new();
+    for (from, tos) in &adj {
+        if !known_names.contains(from) {
+            missing_nodes.insert(from.clone());
+        }
+        for to in tos {
+            if !known_names.contains(to) {
+                missing_nodes.insert(to.clone());
+            }
+        }
+    }
+    let has_missing = !missing_nodes.is_empty();
+    if has_missing {
+        let joined = missing_nodes.into_iter().collect::<Vec<_>>().join(", ");
+        fallback_reasons.insert(format!(
+            "依赖图引用未在 crates.lock.json 登记的节点：{joined}"
+        ));
+    }
+    let cycles = crate::deps::detect_cycles(&adj);
+    if !cycles.is_empty() {
+        let paths: Vec<String> = cycles.iter().map(|c| c.join(" -> ")).collect();
+        fallback_reasons.insert(format!("依赖图存在循环依赖：{}", paths.join("; ")));
+    }
+    if has_missing || !cycles.is_empty() {
         return Ok(ReverseImpactOutcome::FallbackFull);
     }
     if subrepos.is_empty() || subrepos.contains("*") {
@@ -460,25 +489,28 @@ mod tests {
         let guard = TempDirGuard::new("missing-roster")?;
         let known = BTreeSet::from([String::from("kernel")]);
         let mut subs = BTreeSet::from([String::from("kernel")]);
-        let missing =
-            expand_reverse_impact(&guard.0, &known, &mut subs).map_err(|e| e.to_string())?;
-        if missing != ReverseImpactOutcome::FallbackFull {
+        let mut reasons = BTreeSet::new();
+        let missing = expand_reverse_impact(&guard.0, &known, &mut subs, &mut reasons)
+            .map_err(|e| e.to_string())?;
+        if missing != ReverseImpactOutcome::FallbackFull || reasons.is_empty() {
             return Err(format!(
-                "缺失名册且 subrepos 非空须 FallbackFull：{missing:?}"
+                "缺失名册且 subrepos 非空须 FallbackFull 且含原因：{missing:?}, {reasons:?}"
             ));
         }
         let mut empty_subs = BTreeSet::new();
-        let no_sub =
-            expand_reverse_impact(&guard.0, &known, &mut empty_subs).map_err(|e| e.to_string())?;
-        if no_sub != ReverseImpactOutcome::Expanded {
+        let mut empty_reasons = BTreeSet::new();
+        let no_sub = expand_reverse_impact(&guard.0, &known, &mut empty_subs, &mut empty_reasons)
+            .map_err(|e| e.to_string())?;
+        if no_sub != ReverseImpactOutcome::Expanded || !empty_reasons.is_empty() {
             return Err(format!(
                 "缺失名册但 subrepos 为空应保持 Expanded：{no_sub:?}"
             ));
         }
         let mut star_subs = BTreeSet::from([String::from("*")]);
-        let star =
-            expand_reverse_impact(&guard.0, &known, &mut star_subs).map_err(|e| e.to_string())?;
-        if star != ReverseImpactOutcome::Expanded {
+        let mut star_reasons = BTreeSet::new();
+        let star = expand_reverse_impact(&guard.0, &known, &mut star_subs, &mut star_reasons)
+            .map_err(|e| e.to_string())?;
+        if star != ReverseImpactOutcome::Expanded || !star_reasons.is_empty() {
             return Err(format!("缺失名册且已含 * 应保持 Expanded：{star:?}"));
         }
         Ok(())
@@ -527,9 +559,10 @@ mod tests {
         .map(String::from)
         .collect();
         let mut subs = BTreeSet::from([String::from("kernel")]);
-        let outcome =
-            expand_reverse_impact(&guard.0, &known, &mut subs).map_err(|e| e.to_string())?;
-        if outcome != ReverseImpactOutcome::Expanded {
+        let mut reasons = BTreeSet::new();
+        let outcome = expand_reverse_impact(&guard.0, &known, &mut subs, &mut reasons)
+            .map_err(|e| e.to_string())?;
+        if outcome != ReverseImpactOutcome::Expanded || !reasons.is_empty() {
             return Err(format!("合法依赖图不应触发全量回退：{outcome:?}"));
         }
         let got: Vec<&str> = subs.iter().map(String::as_str).collect();
@@ -567,9 +600,13 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         let mut subs = BTreeSet::from([String::from("temporal")]);
-        let cyc = expand_reverse_impact(&guard.0, &known, &mut subs).map_err(|e| e.to_string())?;
-        if cyc != ReverseImpactOutcome::FallbackFull {
-            return Err(format!("含环依赖图须触发 fail-closed 全量回退：{cyc:?}"));
+        let mut cyc_reasons = BTreeSet::new();
+        let cyc = expand_reverse_impact(&guard.0, &known, &mut subs, &mut cyc_reasons)
+            .map_err(|e| e.to_string())?;
+        if cyc != ReverseImpactOutcome::FallbackFull || cyc_reasons.is_empty() {
+            return Err(format!(
+                "含环依赖图须触发 fail-closed 全量回退并记录原因：{cyc:?}, {cyc_reasons:?}"
+            ));
         }
 
         std::fs::write(
@@ -578,11 +615,12 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         let mut subs2 = BTreeSet::from([String::from("temporal")]);
-        let unreg =
-            expand_reverse_impact(&guard.0, &known, &mut subs2).map_err(|e| e.to_string())?;
-        if unreg != ReverseImpactOutcome::FallbackFull {
+        let mut unreg_reasons = BTreeSet::new();
+        let unreg = expand_reverse_impact(&guard.0, &known, &mut subs2, &mut unreg_reasons)
+            .map_err(|e| e.to_string())?;
+        if unreg != ReverseImpactOutcome::FallbackFull || unreg_reasons.is_empty() {
             return Err(format!(
-                "含未登记节点的依赖图须触发 fail-closed 全量回退：{unreg:?}"
+                "含未登记节点的依赖图须触发 fail-closed 全量回退并记录原因：{unreg:?}, {unreg_reasons:?}"
             ));
         }
         Ok(())

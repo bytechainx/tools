@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue`、`guds_validator::CHECKER_VERSION` 与 `std` 文件系统/时间库
-// [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析、发布预检、工具错误及 15 类红队对抗回归场景（含 R4 回归）的端到端 CLI 集成测试
+// [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析（含 `fallback_reasons`）、发布预检、工具错误及 16 类红队对抗回归场景（含 R4/R1-B 回归）的端到端 CLI 集成测试
 // [POS]: `tests/` 下的独立 CLI 黑盒验收测试套件，在隔离临时工作区中端到端验证退出码 0/1/2、安全边界与 JSON 契约
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -113,6 +113,18 @@ fn expect_fallback_full(doc: &JsonValue, unknown: Option<&str>) -> Result<(), St
     expect_str(doc, "status", "PASS")?;
     if !summary_bool(doc, "fallback_full")? {
         return Err(format!("期望 fallback_full == true，输出={doc:?}"));
+    }
+    let reasons_len = doc
+        .get("fallback_reasons")
+        .and_then(JsonValue::as_array)
+        .map_or(0, <[JsonValue]>::len);
+    let reasons_cnt = summary_field(doc, "fallback_reasons_count")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    if reasons_len == 0 || reasons_cnt < 1 {
+        return Err(format!(
+            "全量回退必须输出非空 fallback_reasons 与计数：{doc:?}"
+        ));
     }
     if let Some(u) = unknown {
         summary_has(doc, "unknown_files", u)?;
@@ -239,9 +251,16 @@ fn impact_narrow_mapping_and_unknown_path_fail_closed() -> Result<(), String> {
     let ws = TempWorkspace::new("impact")?;
     let narrow = ws.json("impact", &["--files", OWN_REL], 0)?;
     expect_str(&narrow, "status", "PASS")?;
-    if summary_bool(&narrow, "fallback_full")? {
+    if summary_bool(&narrow, "fallback_full")?
+        || narrow
+            .get("fallback_reasons")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len)
+            != Some(0)
+        || summary_field(&narrow, "fallback_reasons_count").and_then(JsonValue::as_i64) != Some(0)
+    {
         return Err(format!(
-            "窄映射期望 fallback_full == false，输出={narrow:?}"
+            "窄映射期望 fallback_full == false 且 fallback_reasons 为空，输出={narrow:?}"
         ));
     }
     expect_checks_eq(&narrow, &["contracts", "ownership", "registry"])?;
@@ -684,4 +703,47 @@ fn redteam_r4_workspace_glob_exclude_and_missing_edge_roster() -> Result<(), Str
         .map_err(|e| format!("移除 edge-roster.json 失败: {e}"))?;
     let fb_doc = ws_no_roster.json("impact", &["--files", "type/kernel/src/lib.rs"], 0)?;
     expect_fallback_full(&fb_doc, None)
+}
+
+/// 20. R1-B 红队对抗：重复键、重开表头、8KB 深度放大防爆栈、内联表不可变、多行键拒止（exit 2）与表数组子表隔离（exit 0）。
+#[test]
+fn redteam_r1b_toml_security_and_array_table_isolation() -> Result<(), String> {
+    let ws = TempWorkspace::new("redteam-r1b-toml")?;
+    let amp_8kb = format!(
+        "[package]\nname = \"kernel\"\nversion = \"0.1.0\"\nk = {}\"1\"{}\n",
+        "{ a.b.c.d.e.f.g.h = ".repeat(400),
+        " }".repeat(400)
+    );
+    let reject_payloads = [
+        "[package]\nname = \"kernel\"\n[dependencies]\ndecimalx = { path = \"../decimalx\" }\ndecimalx = \"0.1\"\n",
+        "[package]\nname = \"kernel\"\n[dependencies]\na = \"0.1\"\n[dependencies]\nb = \"0.2\"\n",
+        amp_8kb.as_str(),
+        "[package]\nname = \"kernel\"\n[dependencies]\nx = { a = { b = \"1\" }, a.c = \"2\" }\n",
+        "[package]\nname = \"kernel\"\n[dependencies]\n\"\"\"decimalx\"\"\" = \"0.1\"\n",
+        "[package]\nname = \"kernel\"\n[dependencies]\n'''decimalx''' = \"0.1\"\n",
+        "[package]\nname = \"kernel\"\nfoo = 1 bar = \"decimalx\"\n",
+        "[package]\nname = \"kernel\"\ndesc = \"\"\"hello\"\"\"\"\"\"\n",
+    ];
+    for payload in reject_payloads {
+        ws.write_rel("type/kernel/Cargo.toml", payload)?;
+        let started = Instant::now();
+        let doc = scan_deps(&ws, 2)?;
+        if started.elapsed() > Duration::from_secs(5) {
+            return Err(String::from("畸形/深度放大 Cargo.toml 校验耗时过长"));
+        }
+        expect_tool_error_envelope(&doc, Some("validate"))?;
+    }
+
+    let ws_arr = TempWorkspace::new("redteam-r1b-array-iso")?;
+    ws_arr.write_rel(
+        "infra/redisx/Cargo.toml",
+        concat!(
+            "[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n",
+            "[[dependencies]]\nname = \"fake\"\n",
+            "[dependencies.decimalx]\npath = \"../../type/decimalx\"\n",
+            "[[target]]\nname = \"fake-target\"\n",
+            "[target.x.dependencies]\nkernel = { path = \"../../type/kernel\" }\n",
+        ),
+    )?;
+    expect_str(&scan_deps(&ws_arr, 0)?, "status", "PASS")
 }

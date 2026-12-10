@@ -184,9 +184,9 @@ impl ValidationReport {
     ///
     /// 固定包含：`schema_version`、`checker_version`、`command`、`status`、`summary`、`findings`；
     /// 当 `command == "impact"` 时额外在顶层展开与 JS 同构的 `changed_files`、`affected_checks`、
-    /// `affected_subrepos`、`unknown_files`、`fallback_full`、`base_ref`、`head_ref`、`matched_rules`、
-    /// `affected_gates` 与 `all_checks`；当 `command == "release-check"` 时在顶层展开 `readiness`
-    /// 与 `advisory`，同时完整保留 `summary` 兼容。
+    /// `affected_subrepos`、`unknown_files`、`fallback_full`、`fallback_reasons`、`base_ref`、`head_ref`、
+    /// `matched_rules`、`affected_gates` 与 `all_checks`；当 `command == "release-check"` 时在顶层展开
+    /// `readiness` 与 `advisory`，同时完整保留 `summary` 兼容。
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert(
@@ -213,6 +213,7 @@ impl ValidationReport {
                     "affected_subrepos",
                     "affected_gates",
                     "fallback_full",
+                    "fallback_reasons",
                     "unknown_files",
                 ] {
                     if let Some(val) = summary_map.get(key) {
@@ -220,6 +221,8 @@ impl ValidationReport {
                     }
                 }
             }
+            map.entry(String::from("fallback_reasons"))
+                .or_insert_with(|| JsonValue::Array(Vec::new()));
             map.insert(
                 String::from("all_checks"),
                 JsonValue::Array(
@@ -457,6 +460,10 @@ mod tests {
         assert!(impact_json.get("changed_files").is_some());
         assert!(impact_json.get("affected_checks").is_some());
         assert!(impact_json.get("affected_subrepos").is_some());
+        assert!(
+            impact_json.get("fallback_reasons").is_some(),
+            "impact 顶层必须展开 fallback_reasons"
+        );
         assert!(impact_json.get("unknown_files").is_some());
         assert!(impact_json.get("all_checks").is_some());
         assert!(impact_json

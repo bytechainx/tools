@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 `guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue}` 与 `guds_validator::deps::{detect_cycles, parse_cargo_deps}`
-// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键与重开拦截）的 TDD 核心契约边界测试套件
+// [INPUT]: 依赖 `guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue}`、`guds_validator::deps::{detect_cycles, parse_cargo_deps, parse_cargo_deps_strict}` 与 `guds_validator::error::ToolError`
+// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键、重开表头、内联表不可变、深度放大防爆栈、多行键拒止与表数组子表隔离）的 TDD 核心契约边界测试套件
 // [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 TDD 单元契约集成测试，确保核心纯函数不变量零回归
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use guds_validator::deps::{detect_cycles, parse_cargo_deps};
+use guds_validator::deps::{detect_cycles, parse_cargo_deps, parse_cargo_deps_strict};
+use guds_validator::error::ToolError;
 use guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue};
 
 fn build_adj(edges: &[(&str, &str)]) -> BTreeMap<String, BTreeSet<String>> {
@@ -311,10 +312,15 @@ fn tdd_parse_cargo_deps_deep_nesting_and_malformed_strings_do_not_hang() -> Resu
     Ok(())
 }
 
-/// 10. `parse_cargo_deps` 必须对标准 `[table]` 重复键（含 `[dependencies]` 覆盖攻击）、重复 `[table]` 表头及内联表重复键 fail-closed，且放行合法隐式父表与 `[[bin]]`。
+/// 10. `parse_cargo_deps_strict` 必须对重复键、重开表头、内联表不可变、8KB 深度放大、多行键与词法违规直接返回 `Err(ToolError::Parse)`，且隔离表数组子表与放行合法 3 段依赖子表。
 #[test]
 fn tdd_parse_cargo_deps_rejects_duplicate_table_keys_headers_and_inline_dups() -> Result<(), String>
 {
+    let amp_8kb = format!(
+        "k = {}\"1\"{}\n",
+        "{ a.b.c.d.e.f.g.h = ".repeat(400),
+        " }".repeat(400)
+    );
     let invalid_cases = [
         (
             "[dependencies] 重复键覆盖攻击",
@@ -344,24 +350,50 @@ fn tdd_parse_cargo_deps_rejects_duplicate_table_keys_headers_and_inline_dups() -
             "内联表标量与点号键冲突",
             "[dependencies]\ndecimalx = { path = \"../a\", path.extra = \"1\" }\n",
         ),
+        (
+            "内联表不可变性违背",
+            "dependencies = { k = { package = \"kernel\" }, k.path = \"../kernel\" }\n",
+        ),
+        ("8KB 内联表点号深度放大防爆栈", amp_8kb.as_str()),
+        ("多行基本字符串作键名", "[dependencies]\n\"\"\"decimalx\"\"\" = \"0.1\"\n"),
+        ("多行字面量字符串作键名", "[dependencies]\n'''decimalx''' = \"0.1\"\n"),
+        ("标量后粘连赋值", "[dependencies]\nfoo = 1 bar = \"decimalx\"\n"),
+        ("多行基本串六连引号", "[package]\ndesc = \"\"\"hello\"\"\"\"\"\"\n"),
+        ("多行字面量六连引号", "[package]\ndesc = '''hello''''''\n"),
     ];
     for (label, raw) in invalid_cases {
+        let strict = parse_cargo_deps_strict(raw);
+        if !matches!(strict, Err(ToolError::Parse { .. })) {
+            return Err(format!(
+                "{label} 必须直接返回 Err(ToolError::Parse)，实际={strict:?}"
+            ));
+        }
         let deps = parse_cargo_deps(raw);
         if !deps.is_empty() {
-            return Err(format!(
-                "{label} 必须 fail-closed 返回空依赖，实际={deps:?}"
-            ));
+            return Err(format!("{label} 降级扫描不得返回伪依赖，实际={deps:?}"));
         }
     }
     let legal = concat!(
         "[dependencies.temporal]\npath = \"../temporal\"\n",
+        "[dependencies.decimalx.extra]\nfoo = \"bar\"\n",
         "[dependencies]\nclickhousex = \"0.2\"\n",
         "[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n",
     );
-    let ok_deps = parse_cargo_deps(legal);
-    if ok_deps != vec!["clickhousex", "temporal"] {
+    let ok_deps = parse_cargo_deps_strict(legal).map_err(|e| format!("合法清单应通过: {e}"))?;
+    if ok_deps != vec!["clickhousex", "decimalx", "temporal"] {
         return Err(format!(
-            "合法隐式父表与 [[bin]] 应正常解析，实际={ok_deps:?}"
+            "合法隐式父表、3 段子表与 [[bin]] 解析不符，实际={ok_deps:?}"
+        ));
+    }
+    let arr_iso = concat!(
+        "[[dependencies]]\nname = \"a\"\n[dependencies.decimalx]\npath = \"../decimalx\"\n",
+        "[[target]]\nname = \"t\"\n[target.x.dependencies]\nkernel = \"0.1\"\n",
+    );
+    let iso_deps =
+        parse_cargo_deps_strict(arr_iso).map_err(|e| format!("表数组子表应合法: {e}"))?;
+    if !iso_deps.is_empty() {
+        return Err(format!(
+            "[[dependencies]]/[[target]] 子表不得误提为依赖，实际={iso_deps:?}"
         ));
     }
     Ok(())

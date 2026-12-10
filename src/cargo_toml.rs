@@ -1,5 +1,5 @@
 // [INPUT]: 接收 Cargo.toml UTF-8 原文与工作区路径，依赖 crate::error::ToolError 与 crate::toml_cursor（含 HeaderKind/TomlSchema）
-// [OUTPUT]: 导出 CargoManifest（含 workspace_exclude）、CargoDep、RelPathKind、parse_cargo_manifest、validate_rel_segments、resolve_cargo_rel_no_symlink 与带排除及扇出上限的 expand_workspace_members
+// [OUTPUT]: 导出 CargoManifest（含 workspace_exclude）、CargoDep、RelPathKind、TVal（含迭代 Drop 与内联表封口标记）、parse_cargo_manifest、validate_rel_segments、resolve_cargo_rel_no_symlink 与带排除及扇出上限的 expand_workspace_members
 // [POS]: guds-validator 的 TOML 依赖解析与工作区成员防越界/防软链/防通配符 DoS 展开子模块，仅由 crate::deps 消费
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -33,8 +33,8 @@ impl CargoDep {
     pub(crate) fn is_dot_path(&self) -> bool {
         self.path.as_deref().is_some_and(|raw| {
             let norm = raw.trim().replace('\\', "/");
-            let stripped = norm.trim_end_matches('/');
-            stripped == "." || stripped == "./."
+            let mut segs = norm.split('/').filter(|s| !s.is_empty()).peekable();
+            segs.peek().is_some() && segs.all(|s| s == ".")
         })
     }
 }
@@ -57,23 +57,29 @@ enum DepKind {
     Dev,
 }
 
-#[derive(Clone, Copy)]
-enum Sec {
-    Root,
-    Other,
-    Pkg,
-    Workspace,
-    TargetRoot,
-    Target,
-    Deps(DepKind),
-    Sub(DepKind),
-}
-
 pub(crate) enum TVal {
     Str(String),
     Arr(Vec<TVal>),
-    Tbl(BTreeMap<String, TVal>),
+    Tbl {
+        map: BTreeMap<String, TVal>,
+        inline_sealed: bool,
+    },
     Other,
+}
+
+impl Drop for TVal {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let drain = |val: &mut TVal, work: &mut Vec<TVal>| match val {
+            Self::Arr(items) => work.append(items),
+            Self::Tbl { map, .. } => work.extend(std::mem::take(map).into_values()),
+            Self::Str(_) | Self::Other => {}
+        };
+        drain(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain(&mut node, &mut stack);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,73 +87,97 @@ struct ParseState {
     pkg_name: Option<String>,
     workspace_members: Vec<String>,
     workspace_exclude: Vec<String>,
-    recs: BTreeMap<(DepKind, usize, String, String), RawDep>,
+    recs: BTreeMap<(DepKind, &'static str, String, String), RawDep>,
 }
 
 impl ParseState {
     fn set_pkg_name(&mut self, val: &TVal) {
         if let TVal::Str(raw) = val {
-            if !raw.trim().is_empty() {
-                self.pkg_name = Some(raw.trim().to_string());
+            let t = raw.trim();
+            if !t.is_empty() {
+                self.pkg_name = Some(t.to_string());
             }
         }
     }
 
-    fn apply_dep_entry(
-        &mut self,
-        kind: DepKind,
-        seq: usize,
-        scope: &str,
-        keys: &[String],
-        val: TVal,
-    ) {
-        visit_tbl_or_key(keys, val, |alias, rest, v| {
-            let t = alias.trim();
-            if !t.is_empty() {
-                let k = (kind, seq, scope.to_string(), t.to_string());
-                apply_dep_val(self.recs.entry(k).or_default(), rest, v);
+    fn record_dep_header(&mut self, section_path: &[String]) {
+        if let Some((kind, tag, target_scope, rest)) = match_dep_path(section_path) {
+            if let Some(alias) = rest
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.recs
+                    .entry((kind, tag, target_scope.to_string(), alias.to_string()))
+                    .or_default();
             }
-        });
+        }
     }
 
-    fn apply_workspace_kv(&mut self, seq: usize, keys: &[String], val: TVal) {
-        visit_tbl_or_key(keys, val, |k, rest, v| match k {
-            "members" if rest.is_empty() => extend_str_array(&mut self.workspace_members, v),
-            "exclude" if rest.is_empty() => extend_str_array(&mut self.workspace_exclude, v),
-            "dependencies" => self.apply_dep_entry(DepKind::Normal, seq, "ws", rest, v),
-            _ => {}
-        });
-    }
-
-    fn apply_target_kv(&mut self, seq: usize, cfg: &str, keys: &[String], val: TVal) {
-        visit_tbl_or_key(keys, val, |k, rest, v| {
-            if let Some((kind, tag)) = dep_bucket_tag(k) {
-                self.apply_dep_entry(kind, seq, &format!("t:{cfg}:{tag}"), rest, v);
+    fn apply_full_path(&mut self, base_path: Vec<String>, val: TVal) {
+        let mut work = vec![(base_path, val)];
+        while let Some((full_path, mut cur)) = work.pop() {
+            let Some(head) = full_path.first().map(String::as_str) else {
+                continue;
+            };
+            if !matches!(
+                head,
+                "package"
+                    | "workspace"
+                    | "target"
+                    | "dependencies"
+                    | "dev-dependencies"
+                    | "build-dependencies"
+            ) {
+                continue;
             }
-        });
-    }
-
-    fn apply_target_root_kv(&mut self, seq: usize, keys: &[String], val: TVal) {
-        visit_tbl_or_key(keys, val, |cfg, rest, v| {
-            self.apply_target_kv(seq, cfg, rest, v);
-        });
-    }
-
-    fn apply_root_kv(&mut self, seq: usize, keys: &[String], val: TVal) {
-        visit_tbl_or_key(keys, val, |head, rest, v| match head {
-            "package" => visit_tbl_or_key(rest, v, |k, r, pv| {
-                if k == "name" && r.is_empty() {
-                    self.set_pkg_name(&pv);
+            if head == "package" && full_path.len() >= 2 {
+                if full_path.len() == 2 && full_path[1] == "name" {
+                    self.set_pkg_name(&cur);
                 }
-            }),
-            "workspace" => self.apply_workspace_kv(seq, rest, v),
-            "target" => self.apply_target_root_kv(seq, rest, v),
-            other => {
-                if let Some((kind, tag)) = dep_bucket_tag(other) {
-                    self.apply_dep_entry(kind, seq, tag, rest, v);
+                continue;
+            }
+            if head == "workspace" && full_path.len() == 2 {
+                if full_path[1] == "members" {
+                    extend_str_array(&mut self.workspace_members, &mut cur);
+                    continue;
+                }
+                if full_path[1] == "exclude" {
+                    extend_str_array(&mut self.workspace_exclude, &mut cur);
+                    continue;
                 }
             }
-        });
+            if let Some((kind, tag, target_scope, rest)) = match_dep_path(&full_path) {
+                if let Some(alias) = rest
+                    .first()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let rec = self
+                        .recs
+                        .entry((kind, tag, target_scope.to_string(), alias.to_string()))
+                        .or_default();
+                    if rest.len() == 2 {
+                        if let TVal::Str(ref s) = cur {
+                            if rest[1] == "package" && !s.trim().is_empty() {
+                                rec.pkg_override = Some(s.trim().to_string());
+                            } else if rest[1] == "path" {
+                                rec.path = Some(s.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let TVal::Tbl { ref mut map, .. } = cur {
+                for (k, v) in std::mem::take(map) {
+                    let mut child = full_path.clone();
+                    child.push(k);
+                    work.push((child, v));
+                }
+            }
+        }
     }
 
     fn into_manifest(self) -> CargoManifest {
@@ -178,26 +208,30 @@ impl ParseState {
     }
 }
 
-fn extend_str_array(dst: &mut Vec<String>, val: TVal) {
+fn extend_str_array(dst: &mut Vec<String>, val: &mut TVal) {
     if let TVal::Arr(items) = val {
-        for item in items {
-            if let TVal::Str(s) = item {
-                dst.push(s);
+        for mut item in std::mem::take(items) {
+            if let TVal::Str(ref mut s) = item {
+                dst.push(std::mem::take(s));
             }
         }
     }
 }
 
-fn visit_tbl_or_key(keys: &[String], val: TVal, mut f: impl FnMut(&str, &[String], TVal)) {
-    match (keys.split_first(), val) {
-        (Some((head, rest)), v) => f(head, rest, v),
-        (None, TVal::Tbl(tbl)) => {
-            for (k, v) in tbl {
-                f(&k, &[], v);
-            }
-        }
-        (None, _) => {}
+fn match_dep_path(full_path: &[String]) -> Option<(DepKind, &'static str, &str, &[String])> {
+    let (first, rest) = full_path.split_first()?;
+    if let Some((kind, tag)) = dep_bucket_tag(first) {
+        return Some((kind, tag, "", rest));
     }
+    if first == "workspace" && rest.first().map(String::as_str) == Some("dependencies") {
+        return Some((DepKind::Normal, "ws", "", &rest[1..]));
+    }
+    if first == "target" && rest.len() >= 2 {
+        if let Some((kind, tag)) = dep_bucket_tag(&rest[1]) {
+            return Some((kind, tag, rest[0].as_str(), &rest[2..]));
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolError> {
@@ -207,7 +241,7 @@ pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolE
         b: src.as_bytes(),
         p: 0,
     };
-    let (mut sec, mut sub_dep, mut seq) = (Sec::Root, None, 0usize);
+    let (mut section_path, mut in_array_table) = (Vec::<String>::new(), false);
     let (mut state, mut schema) = (ParseState::default(), TomlSchema::new());
     while c.p < c.b.len() {
         c.skip_ws();
@@ -215,22 +249,11 @@ pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolE
             break;
         }
         if c.peek() == Some(b'[') {
-            seq += 1;
             let (keys, kind) = parse_header(&mut c)?;
-            schema.open_table(&keys, kind)?;
-            (sec, sub_dep) = if kind == HeaderKind::Array {
-                (Sec::Other, None)
-            } else {
-                classify_header(&keys)
-            };
-            if let (Sec::Sub(dep_kind), Some(alias)) = (
-                sec,
-                sub_dep.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                state
-                    .recs
-                    .entry((dep_kind, seq, String::new(), alias.to_string()))
-                    .or_default();
+            in_array_table = schema.open_table(&keys, kind)?;
+            section_path = keys;
+            if !in_array_table {
+                state.record_dep_header(&section_path);
             }
             continue;
         }
@@ -243,39 +266,14 @@ pub(crate) fn parse_cargo_manifest(raw_src: &str) -> Result<CargoManifest, ToolE
         c.skip_hws();
         let val = c.read_val()?;
         c.expect_line_end()?;
-        match sec {
-            Sec::Root => state.apply_root_kv(seq, &keys, val),
-            Sec::Pkg if keys.len() == 1 && keys[0] == "name" => state.set_pkg_name(&val),
-            Sec::Workspace => state.apply_workspace_kv(seq, &keys, val),
-            Sec::TargetRoot => state.apply_target_root_kv(seq, &keys, val),
-            Sec::Target => state.apply_target_kv(seq, "", &keys, val),
-            Sec::Deps(kind) => state.apply_dep_entry(kind, seq, "", &keys, val),
-            Sec::Sub(kind) => {
-                if let Some(alias) = sub_dep.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let k = (kind, seq, String::new(), alias.to_string());
-                    apply_dep_val(state.recs.entry(k).or_default(), &keys, val);
-                }
-            }
-            Sec::Pkg | Sec::Other => {}
+        if !in_array_table {
+            let mut full_path = Vec::with_capacity(section_path.len() + keys.len());
+            full_path.extend(section_path.iter().cloned());
+            full_path.extend(keys);
+            state.apply_full_path(full_path, val);
         }
     }
     Ok(state.into_manifest())
-}
-
-fn apply_dep_val(rec: &mut RawDep, sub: &[String], val: TVal) {
-    match (sub, val) {
-        ([], TVal::Tbl(tbl)) => {
-            if let Some(TVal::Str(pkg)) = tbl.get("package") {
-                rec.pkg_override = Some(pkg.clone());
-            }
-            if let Some(TVal::Str(path)) = tbl.get("path") {
-                rec.path = Some(path.clone());
-            }
-        }
-        ([k], TVal::Str(s)) if k == "package" => rec.pkg_override = Some(s),
-        ([k], TVal::Str(s)) if k == "path" => rec.path = Some(s),
-        _ => {}
-    }
 }
 
 fn parse_header(c: &mut Cursor<'_>) -> Result<(Vec<String>, HeaderKind), ToolError> {
@@ -301,42 +299,6 @@ fn parse_header(c: &mut Cursor<'_>) -> Result<(Vec<String>, HeaderKind), ToolErr
         return Err(toml_parse_err("Cargo.toml 表头不能为空"));
     }
     Ok((keys, kind))
-}
-
-fn classify_header(keys: &[String]) -> (Sec, Option<String>) {
-    if keys.len() == 1 {
-        return match keys[0].as_str() {
-            "package" => (Sec::Pkg, None),
-            "workspace" => (Sec::Workspace, None),
-            "target" => (Sec::TargetRoot, None),
-            other => dep_bucket(other).map_or((Sec::Other, None), |kind| (Sec::Deps(kind), None)),
-        };
-    }
-    if keys[0] == "workspace" && keys[1] == "dependencies" {
-        return match keys.len() {
-            2 => (Sec::Deps(DepKind::Normal), None),
-            3 => (Sec::Sub(DepKind::Normal), Some(keys[2].clone())),
-            _ => (Sec::Other, None),
-        };
-    }
-    if keys[0] == "target" {
-        if keys.len() == 2 {
-            return (Sec::Target, None);
-        }
-        return match dep_bucket(&keys[2]) {
-            Some(kind) if keys.len() == 3 => (Sec::Deps(kind), None),
-            Some(kind) if keys.len() == 4 => (Sec::Sub(kind), Some(keys[3].clone())),
-            _ => (Sec::Other, None),
-        };
-    }
-    match dep_bucket(&keys[0]) {
-        Some(kind) if keys.len() == 2 => (Sec::Sub(kind), Some(keys[1].clone())),
-        _ => (Sec::Other, None),
-    }
-}
-
-fn dep_bucket(name: &str) -> Option<DepKind> {
-    dep_bucket_tag(name).map(|(kind, _)| kind)
 }
 
 fn dep_bucket_tag(name: &str) -> Option<(DepKind, &'static str)> {
@@ -683,8 +645,10 @@ mod tests {
     #[test]
     fn rejects_malformed_toml_and_duplicate_table_keys_or_headers() -> Result<(), String> {
         let deep = format!("a = {}{}", "[".repeat(100), "]".repeat(100));
+        let amp = format!("a = {}\"1\"{}", "{ k.k.k.k = ".repeat(20), " }".repeat(20));
         let cases = [
             ("100层嵌套数组", deep.as_str()),
+            ("内联表点号深度放大", amp.as_str()),
             ("非法多字节转义", "[package]\nname = \"\\中abc\"\n"),
             ("未闭合多行基本串", "[package]\ndesc = \"\"\"\n未闭合\n"),
             ("未闭合多行字面量", "[package]\ndesc = '''\n未闭合\n"),
@@ -703,11 +667,40 @@ mod tests {
                 "内联表重复键",
                 "[dependencies]\nx = { path = \"a\", path = \"b\" }\n",
             ),
+            ("内联表不可变", "x = { a = { b = \"1\" }, a.c = \"2\" }\n"),
+            ("多行基本串作键", "\"\"\"a\"\"\" = \"1\"\n"),
+            ("多行字面量作键", "'''a''' = \"1\"\n"),
+            ("标量粘连赋值", "foo = 1 bar = \"decimalx\"\n"),
+            ("六连双引号", "desc = \"\"\"hello\"\"\"\"\"\"\n"),
+            ("六连单引号", "desc = '''hello''''''\n"),
         ];
         for (label, src) in cases {
             if !matches!(parse_cargo_manifest(src), Err(ToolError::Parse { .. })) {
                 return Err(format!("{label} 必须返回 Err(ToolError::Parse)"));
             }
+        }
+        let arr_iso = concat!(
+            "[[dependencies]]\nname = \"a\"\n[dependencies.decimalx]\npath = \"../decimalx\"\n",
+            "[[target]]\nname = \"t\"\n[target.x.dependencies]\nkernel = \"0.1\"\n",
+        );
+        if !parse_cargo_manifest(arr_iso)
+            .map_err(|e| e.to_string())?
+            .deps
+            .is_empty()
+        {
+            return Err(String::from("表数组子表不应误提为依赖"));
+        }
+        let sub3 = parse_cargo_manifest("[dependencies.decimalx.extra]\npath = \"../bad\"\n")
+            .map_err(|e| e.to_string())?;
+        if sub3.deps.len() != 1 || sub3.deps[0].pkg != "decimalx" || sub3.deps[0].path.is_some() {
+            return Err(String::from("3段依赖子表须提取包名且不覆盖 path"));
+        }
+        let dot_m = parse_cargo_manifest(
+            "[dependencies]\na = { path = \"././.\" }\nb = { path = \".//.\" }\n",
+        )
+        .map_err(|e| e.to_string())?;
+        if !dot_m.deps.iter().all(super::CargoDep::is_dot_path) {
+            return Err(String::from("is_dot_path 须识别 ././. 与 .//."));
         }
         Ok(())
     }
