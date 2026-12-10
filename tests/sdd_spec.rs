@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue` 与 `std::fs`
-// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 6 项规范/R4 对抗回归的 SDD 规格不变量测试套件
+// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 7 项规范/对抗回归的 SDD 规格不变量测试套件
 // [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 SDD 规格验证测试，锁定需求规格与实现行为同构
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -16,7 +16,7 @@ use guds_validator::json::JsonValue;
 use common::{
     build_crates_lock, build_evidence, build_matrix, build_ownership, expect_release_contract,
     expect_str, expect_tool_error_envelope, finding_codes, summary_field, TempWorkspace,
-    CONTRACTS_REL, VALID_COMMIT_SHA,
+    CONTRACTS_REL, EDGE_ROSTER_REL, VALID_COMMIT_SHA,
 };
 
 fn expect_finding(doc: &JsonValue, code: &str) -> Result<(), String> {
@@ -523,4 +523,38 @@ fn sdd_reg_r4_release_pull_bypass_lowercase_blocked_and_sha256_digest() -> Resul
         1,
     )?;
     expect_finding(&bad_doc, "GUDS.EVIDENCE.STALE")
+}
+
+/// 回归 7（R2-B）：`impact` 未知路径不得短路 `edge-roster.json` 校验，非对象/坏 JSON 返回 exit 2，多条畸形授权边逐条写入回退原因，控制面统一命中 `control-plane-fallback`。
+#[test]
+fn sdd_reg_impact_no_short_circuit_non_object_roster_and_control_plane_rule() -> Result<(), String>
+{
+    let ws = TempWorkspace::new("sdd-reg-impact-roster-parity")?;
+    let cp = ws.json("impact", &["--files", "crates.lock.json"], 0)?;
+    expect_array_contains(&cp, "matched_rules", "control-plane-fallback")?;
+    expect_array_contains(
+        &cp,
+        "fallback_reasons",
+        "命中控制面全量回退规则：control-plane-fallback",
+    )?;
+
+    ws.write_rel(
+        EDGE_ROSTER_REL,
+        r#"{"allowed_edges":[{"from":"a","authorized":true},{"from":"b","to":"","authorized":true}]}"#,
+    )?;
+    let multi = ws.json("impact", &["--files", "untracked/mystery.txt"], 0)?;
+    if summary_field(&multi, "fallback_full").and_then(JsonValue::as_bool) != Some(true)
+        || summary_field(&multi, "fallback_reasons_count").and_then(JsonValue::as_i64) != Some(3)
+    {
+        return Err(format!(
+            "未知路径+2条畸形授权边须累加 3 条回退原因且不短路：{multi:?}"
+        ));
+    }
+
+    for bad_roster in ["[]", "{not-json"] {
+        ws.write_rel(EDGE_ROSTER_REL, bad_roster)?;
+        let err_doc = ws.json("impact", &["--files", "untracked/mystery.txt"], 2)?;
+        expect_tool_error_envelope(&err_doc, Some("impact"))?;
+    }
+    Ok(())
 }

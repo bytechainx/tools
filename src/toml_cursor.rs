@@ -1,6 +1,6 @@
 // [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::TVal` 与 `crate::error::ToolError`。
 // [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`HeaderKind`、`TomlSchema`、`Cursor` 及返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析、表数组隔离、内联表不可变性与标准表/键唯一性校验方法。
-// [POS]: `guds-validator` 的 TOML 词法与结构唯一性校验底层，仅由 `crate::cargo_toml` 消费，强制 64 层累计嵌套上限、内联表封口、多行键拒止、标准表重复键/重开拦截与 UTF-8 转义边界 fail-closed 安全。
+// [POS]: `guds-validator` 的 TOML 词法与结构唯一性校验底层，仅由 `crate::cargo_toml` 消费，强制 64 层累计嵌套上限、内联表禁换行/注释与封口、多行键拒止、标准表重复键/重开拦截与 UTF-8 转义边界 fail-closed 安全。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! Cargo.toml 词法游标与字符串转义解码子模块。
@@ -372,30 +372,32 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn skip_container_ws(&mut self, is_array: bool) {
+        if is_array {
+            self.skip_ws();
+        } else {
+            self.skip_hws();
+        }
+    }
+
     fn prepare_slot(&mut self, stack: &mut Vec<Frame>) -> Result<Option<TVal>, ToolError> {
         let Some(is_array) = stack.last().map(|f| matches!(f, Frame::Array(_))) else {
             self.skip_hws();
             return Ok(None);
         };
-        self.skip_ws();
+        self.skip_container_ws(is_array);
         if self.p >= self.b.len() {
             return Err(toml_parse_err("Cargo.toml 数组或内联表未闭合"));
         }
         if is_array {
-            if self.eat(b']') {
-                if let Some(Frame::Array(items)) = stack.pop() {
-                    return Ok(Some(TVal::Arr(items)));
-                }
-            }
-            return Ok(None);
+            return if self.eat(b']') {
+                Ok(Some(pop_frame(stack)?))
+            } else {
+                Ok(None)
+            };
         }
         if self.eat(b'}') {
-            if let Some(Frame::Inline { map, .. }) = stack.pop() {
-                return Ok(Some(TVal::Tbl {
-                    map,
-                    inline_sealed: true,
-                }));
-            }
+            return Ok(Some(pop_frame(stack)?));
         }
         let entry_keys = self.read_keys()?;
         self.skip_hws();
@@ -404,7 +406,8 @@ impl<'a> Cursor<'a> {
                 "Cargo.toml 内联表键值对语法无效，缺少键名或 '='",
             ));
         }
-        if stack_depth(stack).saturating_add(entry_keys.len()) > MAX_NESTING_DEPTH {
+        let parent_depth = stack_depth(&stack[..stack.len().saturating_sub(1)]);
+        if parent_depth.saturating_add(entry_keys.len()) > MAX_NESTING_DEPTH {
             return Err(toml_parse_err(format!(
                 "Cargo.toml 内联表点号键累计嵌套深度超过上限 {MAX_NESTING_DEPTH}"
             )));
@@ -462,29 +465,22 @@ impl<'a> Cursor<'a> {
         let Some(frame) = stack.last_mut() else {
             return Ok(Some(val));
         };
-        let (close_ch, err_msg) = match frame {
+        let (is_array, close_ch, err_msg) = match frame {
             Frame::Array(items) => {
                 items.push(val);
-                (b']', "Cargo.toml 数组元素后缺少 ',' 或未闭合 ']'")
+                (true, b']', "Cargo.toml 数组元素后缺少 ',' 或未闭合 ']'")
             }
             Frame::Inline { map, keys } => {
                 let entry_keys = std::mem::take(keys);
                 insert_dotted(map, &entry_keys, val)?;
-                (b'}', "Cargo.toml 内联表条目后缺少 ',' 或未闭合 '}'")
+                (false, b'}', "Cargo.toml 内联表条目后缺少 ',' 或未闭合 '}'")
             }
         };
-        self.skip_ws();
+        self.skip_container_ws(is_array);
         if self.eat(b',') {
             Ok(None)
         } else if self.eat(close_ch) {
-            match stack.pop() {
-                Some(Frame::Array(done)) => Ok(Some(TVal::Arr(done))),
-                Some(Frame::Inline { map, .. }) => Ok(Some(TVal::Tbl {
-                    map,
-                    inline_sealed: true,
-                })),
-                None => Err(toml_parse_err("Cargo.toml 容器解析栈状态异常")),
-            }
+            Ok(Some(pop_frame(stack)?))
         } else {
             Err(toml_parse_err(err_msg))
         }
@@ -670,6 +666,17 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn pop_frame(stack: &mut Vec<Frame>) -> Result<TVal, ToolError> {
+    match stack.pop() {
+        Some(Frame::Array(items)) => Ok(TVal::Arr(items)),
+        Some(Frame::Inline { map, .. }) => Ok(TVal::Tbl {
+            map,
+            inline_sealed: true,
+        }),
+        None => Err(toml_parse_err("Cargo.toml 容器解析栈状态异常")),
+    }
+}
+
 fn stack_depth(stack: &[Frame]) -> usize {
     stack
         .iter()
@@ -723,16 +730,17 @@ mod tests {
     #[test]
     fn insert_dotted_and_schema_reject_sealed_inline_and_array_scope() -> Result<(), String> {
         let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let err = |e: ToolError| e.to_string();
         let mut tbl = BTreeMap::new();
         let put =
             |m: &mut BTreeMap<String, TVal>, ks: &[&str], v: TVal| insert_dotted(m, &sv(ks), v);
-        put(&mut tbl, &["foo", "path"], TVal::Str("../a".into())).map_err(|e| e.to_string())?;
-        put(&mut tbl, &["foo", "version"], TVal::Str("0.1".into())).map_err(|e| e.to_string())?;
+        put(&mut tbl, &["foo", "path"], TVal::Str("../a".into())).map_err(err)?;
+        put(&mut tbl, &["foo", "version"], TVal::Str("0.1".into())).map_err(err)?;
         let sealed = TVal::Tbl {
             map: BTreeMap::from([(String::from("b"), TVal::Str("1".into()))]),
             inline_sealed: true,
         };
-        put(&mut tbl, &["sealed"], sealed).map_err(|e| e.to_string())?;
+        put(&mut tbl, &["sealed"], sealed).map_err(err)?;
         for bad in [
             put(&mut tbl, &["foo", "path"], TVal::Str("../b".into())),
             put(&mut tbl, &["foo"], TVal::Str("1".into())),
@@ -740,19 +748,17 @@ mod tests {
             put(&mut tbl, &["sealed", "c"], TVal::Str("2".into())),
         ] {
             if !matches!(bad, Err(ToolError::Parse { .. })) {
-                return Err(String::from(
-                    "insert_dotted 必须拒绝重复、冲突与已封口内联表扩展",
-                ));
+                return Err(String::from("insert_dotted 须拒绝重复、冲突与封口扩展"));
             }
         }
         let mut schema = TomlSchema::new();
         let in_arr = schema
             .open_table(&sv(&["dependencies"]), HeaderKind::Array)
-            .map_err(|e| e.to_string())?;
-        let sub_in_arr = schema
+            .map_err(err)?;
+        let sub = schema
             .open_table(&sv(&["dependencies", "decimalx"]), HeaderKind::Table)
-            .map_err(|e| e.to_string())?;
-        if !in_arr || !sub_in_arr {
+            .map_err(err)?;
+        if !in_arr || !sub {
             return Err(String::from("表数组及其子表必须标记 in_array_table = true"));
         }
         Ok(())

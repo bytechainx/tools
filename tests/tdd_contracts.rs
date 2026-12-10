@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue}`、`guds_validator::deps::{detect_cycles, parse_cargo_deps, parse_cargo_deps_strict}` 与 `guds_validator::error::ToolError`
-// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键、重开表头、内联表不可变、深度放大防爆栈、多行键拒止与表数组子表隔离）的 TDD 核心契约边界测试套件
+// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键、重开表头、内联表不可变、禁换行/注释、64/65 层深度边界、多行键拒止与表数组子表隔离）的 TDD 核心契约边界测试套件
 // [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 TDD 单元契约集成测试，确保核心纯函数不变量零回归
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -190,7 +190,7 @@ fn tdd_detect_cycles_overlapping_figure_eight_finds_all_simple_cycles() -> Resul
     Ok(())
 }
 
-/// 7. `parse_cargo_deps` 提取标准依赖段、目标平台段、子表与 `package = "..."` 重命名依赖，并忽略注释与多行属性键。
+/// 7. `parse_cargo_deps` 提取标准依赖段、目标平台段、子表与 `package = "..."` 重命名依赖，并忽略注释与数组等非依赖字段。
 #[test]
 fn tdd_parse_cargo_deps_extracts_standard_target_subtable_and_alias() -> Result<(), String> {
     let toml = r#"
@@ -202,11 +202,7 @@ edition = "2021"
 [dependencies]
 # ghost_comment = "0.1"
 kernel = "0.1"
-dec_alias = {
-  package = "decimalx",
-  path = "../decimalx",
-  features = ["serde"]
-}
+dec_alias = { package = "decimalx", path = "../decimalx", features = ["serde"] }
 
 [dependencies.temporal]
 path = "../temporal"
@@ -360,6 +356,22 @@ fn tdd_parse_cargo_deps_rejects_duplicate_table_keys_headers_and_inline_dups() -
         ("标量后粘连赋值", "[dependencies]\nfoo = 1 bar = \"decimalx\"\n"),
         ("多行基本串六连引号", "[package]\ndesc = \"\"\"hello\"\"\"\"\"\"\n"),
         ("多行字面量六连引号", "[package]\ndesc = '''hello''''''\n"),
+        (
+            "内联表换行（TOML 1.0 禁止）",
+            "[dependencies]\ndec_alias = {\n  package = \"decimalx\",\n  path = \"../decimalx\"\n}\n",
+        ),
+        (
+            "内联表闭合前换行（TOML 1.0 禁止）",
+            "[dependencies]\ndec_alias = { package = \"decimalx\"\n}\n",
+        ),
+        (
+            "内联表逗号后 # 注释（TOML 1.0 禁止）",
+            "[dependencies]\ndec_alias = { package = \"decimalx\", # cmt\n  path = \"../decimalx\" }\n",
+        ),
+        (
+            "内联表值后 # 注释（TOML 1.0 禁止）",
+            "[dependencies]\ndec_alias = { package = \"decimalx\" # cmt\n}\n",
+        ),
     ];
     for (label, raw) in invalid_cases {
         let strict = parse_cargo_deps_strict(raw);
@@ -395,6 +407,48 @@ fn tdd_parse_cargo_deps_rejects_duplicate_table_keys_headers_and_inline_dups() -
         return Err(format!(
             "[[dependencies]]/[[target]] 子表不得误提为依赖，实际={iso_deps:?}"
         ));
+    }
+    Ok(())
+}
+
+/// 11. `parse_cargo_deps_strict` 内联表与点号键累计嵌套深度边界精确对齐 TOML 64 层通过、65 层拒止。
+#[test]
+fn tdd_parse_cargo_deps_inline_depth_boundary_64_pass_65_reject() -> Result<(), String> {
+    let nested_inline = |depth: usize| {
+        format!(
+            "[package]\nname = \"k\"\nk = {}\"1\"{}\n",
+            "{ a = ".repeat(depth),
+            " }".repeat(depth)
+        )
+    };
+    let dotted_inline = |segs: usize| {
+        let key = (0..segs).map(|_| "a").collect::<Vec<_>>().join(".");
+        format!("[package]\nname = \"k\"\nk = {{ {key} = \"1\" }}\n")
+    };
+    let mixed_inline = |segs: usize| {
+        let key = (0..segs).map(|_| "b").collect::<Vec<_>>().join(".");
+        format!("[package]\nname = \"k\"\nk = {{ a = {{ {key} = \"1\" }} }}\n")
+    };
+
+    for (label, raw) in [
+        ("64 层嵌套内联表", nested_inline(64)),
+        ("单内联表 64 段点号键", dotted_inline(64)),
+        ("2 层内联表+63 段点号键（累计 64）", mixed_inline(63)),
+    ] {
+        parse_cargo_deps_strict(&raw)
+            .map_err(|e| format!("{label} 必须通过（深度=64），实际失败: {e}"))?;
+    }
+    for (label, raw) in [
+        ("65 层嵌套内联表", nested_inline(65)),
+        ("单内联表 65 段点号键", dotted_inline(65)),
+        ("2 层内联表+64 段点号键（累计 65）", mixed_inline(64)),
+    ] {
+        let res = parse_cargo_deps_strict(&raw);
+        if !matches!(res, Err(ToolError::Parse { .. })) {
+            return Err(format!(
+                "{label} 必须返回 Err(ToolError::Parse)（深度=65），实际={res:?}"
+            ));
+        }
     }
     Ok(())
 }

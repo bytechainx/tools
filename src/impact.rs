@@ -1,17 +1,17 @@
-// [INPUT]: 依赖 `crate::impact_graph`、`crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_contained_utf8_no_symlink`、`crate::ALL_VALIDATE_CHECKS` 与 `std::process::Command`，接收显式变更文件列表或 Git diff 引用范围。
-// [OUTPUT]: 导出 `analyze_impact`，结合 `crates.lock.json` 与 `impact_graph` 反向传递闭包输出受影响的 GUDS 检查项、子仓、Gate、是否触发全量回退以及 `fallback_reasons` / `fallback_reasons_count`。
-// [POS]: `guds-validator` 的精准路径映射、Git 差异采集与未知路径 fail-closed 影响分析主入口。
+// [INPUT]: 依赖 `crate::impact_git`、`crate::impact_graph`、`crate::error`、`crate::json` 与 `crate::ALL_VALIDATE_CHECKS`，接收显式变更文件列表或 Git diff 引用范围。
+// [OUTPUT]: 导出 `analyze_impact`，结合 `impact_git` 的受管仓锁索引与 `impact_graph` 反向传递闭包输出受影响的 GUDS 检查项、子仓、Gate、是否触发全量回退以及 `fallback_reasons` / `fallback_reasons_count`。
+// [POS]: `guds-validator` 的精准路径映射、未知路径 fail-closed 与影响范围汇总主入口。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! GUDS 变更影响分析引擎（与工作区 W3 规则同构，fail-closed 全量回退）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 use crate::error::{Finding, ToolError};
-use crate::impact_graph::{expand_reverse_impact, norm_repo_name, ReverseImpactOutcome};
-use crate::json::{parse_json, JsonValue};
+use crate::impact_git::{has_windows_drive_prefix, load_known_lock_repos, resolve_git_diff_files};
+use crate::impact_graph::{expand_reverse_impact, ReverseExpandPolicy, ReverseImpactOutcome};
+use crate::json::JsonValue;
 
 /// GUDS 4 个核心类型基础子仓。
 const CORE_TYPE_SUBREPOS: &[&str] = &["kernel", "decimalx", "temporal", "domainx"];
@@ -90,19 +90,7 @@ pub fn analyze_impact(
     let (raw_files, used_base, used_head) = if let Some(files) = explicit_files {
         (files.to_vec(), None, None)
     } else {
-        let (base, head) = (
-            base_ref.unwrap_or("origin/main"),
-            head_ref.unwrap_or("HEAD"),
-        );
-        validate_git_ref("base_ref", base)?;
-        validate_git_ref("head_ref", head)?;
-        verify_git_commit_ref(root, "base_ref", base)?;
-        verify_git_commit_ref(root, "head_ref", head)?;
-        (
-            collect_git_changed_files(root, base, head)?,
-            Some(base.to_string()),
-            Some(head.to_string()),
-        )
+        resolve_git_diff_files(root, base_ref, head_ref)?
     };
 
     let mut normalized_map: BTreeMap<String, PathSafety> = BTreeMap::new();
@@ -131,12 +119,15 @@ pub fn analyze_impact(
     }
 
     if !normalized_map.is_empty()
-        && !state.fallback_full
         && expand_reverse_impact(
             root,
             &lock_index.known_names,
             &mut state.subrepos,
             &mut state.fallback_reasons,
+            ReverseExpandPolicy {
+                has_subrepo_change: state.has_subrepo_change,
+                already_fallback_full: state.fallback_full,
+            },
         )? == ReverseImpactOutcome::FallbackFull
     {
         state.fallback_full = true;
@@ -215,6 +206,7 @@ struct ImpactState<'a> {
     gates: BTreeSet<String>,
     unknown_files: BTreeSet<String>,
     fallback_reasons: BTreeSet<String>,
+    has_subrepo_change: bool,
     fallback_full: bool,
 }
 
@@ -228,6 +220,7 @@ impl<'a> ImpactState<'a> {
             gates: BTreeSet::new(),
             unknown_files: BTreeSet::new(),
             fallback_reasons: BTreeSet::new(),
+            has_subrepo_change: false,
             fallback_full: false,
         }
     }
@@ -266,15 +259,19 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
             &["GATE-L1", "GATE-L7"],
         );
     } else if is_full_fallback_governance_path(file) {
-        state
-            .matched_rules
-            .insert("workspace-tooling-or-lock".into());
+        state.hit(
+            "control-plane-fallback",
+            &crate::ALL_VALIDATE_CHECKS,
+            &["*"],
+            ALL_GATES,
+        );
         state
             .fallback_reasons
-            .insert("命中控制面全量回退规则：workspace-tooling-or-lock".into());
+            .insert("命中控制面全量回退规则：control-plane-fallback".into());
         state.fallback_full = true;
     } else if let Some(crate_name) = extract_second_segment(file, "type/") {
         if let Some(reg) = lookup_registered_repo(state.known_lock_repos, "type", crate_name) {
+            state.has_subrepo_change = true;
             state.hit(
                 "type-subrepo",
                 &["ownership", "dependencies", "contracts"],
@@ -286,6 +283,7 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
         }
     } else if let Some(crate_name) = extract_second_segment(file, "infra/") {
         if let Some(reg) = lookup_registered_repo(state.known_lock_repos, "infra", crate_name) {
+            state.has_subrepo_change = true;
             state.hit(
                 "infra-subrepo",
                 &["dependencies"],
@@ -296,6 +294,7 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
             state.record_unknown(file);
         }
     } else if let Some(subrepo) = extract_data_domain_subrepo(file, state.known_lock_repos) {
+        state.has_subrepo_change = true;
         state.hit(
             "data-domain-subrepo",
             &["dependencies", "contracts", "evidence"],
@@ -327,90 +326,6 @@ fn is_full_fallback_governance_path(file: &str) -> bool {
             | "scripts/check-gsts-deps.mjs"
     ) || file.starts_with("scripts/lib/")
         || file.starts_with("scripts/check-guds-")
-}
-
-#[derive(Default)]
-struct LockRepoIndex {
-    by_path: BTreeMap<String, String>,
-    known_names: BTreeSet<String>,
-}
-
-/// 读取 `crates.lock.json`（兼容 `repos`/`crates`）中已登记的 `path -> name` 映射与仓名集合。
-fn load_known_lock_repos(root: &Path) -> Result<LockRepoIndex, ToolError> {
-    let mut idx = LockRepoIndex::default();
-    if !crate::probe_optional_path(&root.join("crates.lock.json"))? {
-        return Ok(idx);
-    }
-    let raw = crate::read_contained_utf8_no_symlink(root, "crates.lock.json")?;
-    let doc = parse_json(&raw).map_err(|detail| ToolError::Parse {
-        path: String::from("crates.lock.json"),
-        detail,
-    })?;
-    let Some(repos) = doc
-        .get("repos")
-        .or_else(|| doc.get("crates"))
-        .and_then(JsonValue::as_array)
-    else {
-        return Err(ToolError::Parse {
-            path: String::from("crates.lock.json"),
-            detail: String::from("crates.lock.json 缺少有效的 repos/crates 数组"),
-        });
-    };
-    for item in repos {
-        let Some(raw_name) = item
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .map(norm_repo_name)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        idx.known_names.insert(raw_name.clone());
-        match item.get("path") {
-            None | Some(JsonValue::Null) => {}
-            Some(JsonValue::Str(raw_path)) => {
-                idx.by_path
-                    .insert(validate_lock_repo_path(&raw_name, raw_path)?, raw_name);
-            }
-            Some(_) => {
-                return Err(ToolError::InvalidArg(format!(
-                    "crates.lock.json 仓库 {raw_name} 的 path 必须为字符串"
-                )));
-            }
-        }
-    }
-    Ok(idx)
-}
-
-fn validate_lock_repo_path(repo_name: &str, raw_path: &str) -> Result<String, ToolError> {
-    let trimmed_ws = raw_path.trim();
-    if trimmed_ws.is_empty()
-        || trimmed_ws.contains('\0')
-        || trimmed_ws.chars().any(char::is_control)
-        || trimmed_ws.starts_with('/')
-        || trimmed_ws.starts_with('\\')
-        || has_windows_drive_prefix(trimmed_ws)
-    {
-        return Err(ToolError::InvalidArg(format!(
-            "crates.lock.json 仓库 {repo_name} 含非法或绝对路径：{raw_path}"
-        )));
-    }
-    let norm = trimmed_ws.replace('\\', "/");
-    let mut stripped = norm.as_str();
-    while let Some(rest) = stripped.strip_prefix("./") {
-        stripped = rest;
-    }
-    stripped = stripped.trim_end_matches('/');
-    if stripped.is_empty()
-        || stripped
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(ToolError::InvalidArg(format!(
-            "crates.lock.json 仓库 {repo_name} 含非法越界路径：{raw_path}"
-        )));
-    }
-    Ok(stripped.to_string())
 }
 
 fn lookup_registered_repo<'a>(
@@ -460,98 +375,6 @@ fn is_safe_repo_name(seg: &str) -> bool {
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// 严格按字符白名单校验 Git 引用，禁止参数注入、空白控制字符与范围操作符。
-fn validate_git_ref(label: &str, value: &str) -> Result<(), ToolError> {
-    if value.is_empty() {
-        return Err(ToolError::InvalidArg(format!("Git 引用 {label} 不能为空")));
-    }
-    if value.starts_with('-') {
-        return Err(ToolError::InvalidArg(format!(
-            "Git 引用 {label} 不允许以 '-' 开头：{value}"
-        )));
-    }
-    if value.starts_with('/')
-        || value.ends_with('/')
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || value.strip_suffix(".lock").is_some()
-        || value.contains("..")
-        || value.contains("//")
-        || value.contains("@{")
-    {
-        return Err(ToolError::InvalidArg(format!(
-            "Git 引用 {label} 包含非法路径段或范围符：{value}"
-        )));
-    }
-    if !value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'^' | b'~'))
-    {
-        return Err(ToolError::InvalidArg(format!(
-            "Git 引用 {label} 包含白名单外非法字符：{value}"
-        )));
-    }
-    Ok(())
-}
-
-/// 调用 `git rev-parse --verify --end-of-options <ref>^{commit}` 验证目标引用指向有效提交。
-fn verify_git_commit_ref(root: &Path, label: &str, reference: &str) -> Result<(), ToolError> {
-    let commit_spec = format!("{reference}^{{commit}}");
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--verify", "--end-of-options", &commit_spec])
-        .output()
-        .map_err(|err| ToolError::Git(format!("调用 git rev-parse 校验 {label} 失败：{err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(ToolError::Git(format!(
-            "Git 引用 {label}（{reference}）不是有效提交：{stderr}"
-        )));
-    }
-    Ok(())
-}
-
-/// 调用安全隔离参数的 `git diff -z` 并按 `\0` 拆分采集变更文件路径列表。
-fn collect_git_changed_files(
-    root: &Path,
-    base: &str,
-    head: &str,
-) -> Result<Vec<String>, ToolError> {
-    let range = format!("{base}...{head}");
-    let args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--name-only",
-        "-z",
-        &range,
-        "--",
-    ];
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|err| ToolError::Git(format!("调用 git diff 失败：{err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(ToolError::Git(format!(
-            "git diff --name-only -z {range} 执行失败：{stderr}"
-        )));
-    }
-    let mut files = Vec::new();
-    for raw_bytes in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let path_str = String::from_utf8(raw_bytes.to_vec())
-            .map_err(|err| ToolError::Git(format!("git diff 输出路径非合法 UTF-8：{err}")))?;
-        files.push(path_str);
-    }
-    Ok(files)
-}
-
 /// 归一化候选变更路径并判定安全性：任何绝对路径、驱动器前缀、`..` 或空段均标为 `PathSafety::Unsafe`。
 fn normalize_candidate_path(raw: &str) -> Option<(String, PathSafety)> {
     let trimmed = raw.trim_end_matches(['\r', '\n']).trim();
@@ -580,11 +403,6 @@ fn normalize_candidate_path(raw: &str) -> Option<(String, PathSafety)> {
     Some((stripped.to_string(), safety))
 }
 
-fn has_windows_drive_prefix(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-}
-
 fn insert_all(target: &mut BTreeSet<String>, items: &[&str]) {
     for &item in items {
         target.insert(item.to_string());
@@ -594,20 +412,6 @@ fn insert_all(target: &mut BTreeSet<String>, items: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reject_unsafe_git_refs() {
-        for bad in ["-rf", "HEAD..main", "a b", "refs/@{0}", "main.lock", "a//b"] {
-            assert!(
-                validate_git_ref("base_ref", bad).is_err(),
-                "非法 Git 引用 {bad} 必须被拒绝"
-            );
-        }
-        assert!(
-            validate_git_ref("base_ref", "origin/main").is_ok(),
-            "常规分支引用应通过校验"
-        );
-    }
 
     #[test]
     fn traversal_absolute_and_unknown_subrepo_trigger_fail_closed() {
@@ -681,41 +485,32 @@ mod tests {
     }
 
     #[test]
-    fn bad_lock_path_exclusive_args_and_codepoint_order() -> Result<(), String> {
+    fn exclusive_args_missing_roster_and_control_plane_codepoint_order() -> Result<(), String> {
         struct TempDirGuard(std::path::PathBuf);
         impl Drop for TempDirGuard {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+        fn str_arr<'a>(doc: &'a JsonValue, key: &str) -> Vec<&'a str> {
+            doc.get(key)
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
+                .unwrap_or_default()
+        }
         let guard = TempDirGuard(
             std::env::temp_dir().join(format!("guds-impact-lock-{}", std::process::id())),
         );
         std::fs::create_dir_all(&guard.0).map_err(|e| e.to_string())?;
-        std::fs::write(
-            guard.0.join("crates.lock.json"),
-            r#"{"schema_version":1,"repos":[{"name":"evil","path":"../escape"}]}"#,
-        )
-        .map_err(|e| e.to_string())?;
         let err = |e: ToolError| e.to_string();
-        let bad_lock = analyze_impact(
-            &guard.0,
-            None,
-            None,
-            Some(&[String::from("type/temporal/src/lib.rs")]),
-        );
         let mutex_err = analyze_impact(
             &guard.0,
             Some("main"),
             None,
             Some(&[String::from("type/temporal/src/lib.rs")]),
         );
-        if !matches!(bad_lock, Err(ToolError::InvalidArg(_)))
-            || !matches!(mutex_err, Err(ToolError::InvalidArg(_)))
-        {
-            return Err(format!(
-                "越界 lock 或互斥参数须抛 InvalidArg：{bad_lock:?} / {mutex_err:?}"
-            ));
+        if !matches!(mutex_err, Err(ToolError::InvalidArg(_))) {
+            return Err(format!("互斥参数须抛 InvalidArg：{mutex_err:?}"));
         }
         std::fs::write(
             guard.0.join("crates.lock.json"),
@@ -729,16 +524,11 @@ mod tests {
             Some(&[String::from("type/kernel/src/lib.rs")]),
         )
         .map_err(err)?;
-        let missing_sub: Vec<&str> = missing_roster
-            .get("affected_subrepos")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
-            .unwrap_or_default();
         if missing_roster
             .get("fallback_full")
             .and_then(JsonValue::as_bool)
             != Some(true)
-            || missing_sub != ["*"]
+            || str_arr(&missing_roster, "affected_subrepos") != ["*"]
             || missing_roster
                 .get("fallback_reasons_count")
                 .and_then(JsonValue::as_i64)
@@ -756,11 +546,10 @@ mod tests {
             Some(&[String::from("crates.lock.json")]),
         )
         .map_err(err)?;
-        let checks: Vec<&str> = summary
-            .get("affected_checks")
-            .and_then(JsonValue::as_array)
-            .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
-            .unwrap_or_default();
+        let (checks, rules) = (
+            str_arr(&summary, "affected_checks"),
+            str_arr(&summary, "matched_rules"),
+        );
         if checks
             != [
                 "contracts",
@@ -769,6 +558,7 @@ mod tests {
                 "ownership",
                 "registry",
             ]
+            || rules != ["control-plane-fallback"]
             || summary
                 .get("fallback_reasons_count")
                 .and_then(JsonValue::as_i64)
@@ -776,7 +566,7 @@ mod tests {
                 < 1
         {
             return Err(format!(
-                "affected_checks 须按码点序输出且含回退原因：{checks:?}"
+                "控制面回退须命中 control-plane-fallback 且 checks 按码点序：{rules:?} / {checks:?}"
             ));
         }
         Ok(())
