@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::ownership::scan_ac17_hygiene`、`crate::read_json_file` 与 `crate::registry` 提供的矩阵结构校验能力，读取 `acceptance-matrix.json`。
+// [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::ownership::scan_ac17_hygiene`、`crate::read_json_file` 与 `crate::registry_parse` 提供的矩阵结构校验能力，读取 `acceptance-matrix.json`。
 // [OUTPUT]: 导出 `check_release_readiness`，执行 5 条 `GUDS.RELEASE.NOT_READY` 规则、复用共享 AC-17 卫生扫描与 `AC-001..AC-020` / `GATE-L0..GATE-L9` 全量就绪评估。
 // [POS]: `guds-validator` 的发布门禁子模块，通过 `crate::registry::check_release_readiness` 对外重导出保持调用面兼容。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::error::{Finding, ToolError};
 use crate::json::JsonValue;
-use crate::registry::{
+use crate::registry_parse::{
     collect_matrix_items, put_counts, rel, str_field, validate_acceptance_matrix, MatrixGroup,
     MatrixValidationStats,
 };

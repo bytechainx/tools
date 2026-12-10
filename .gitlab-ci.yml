@@ -70,6 +70,8 @@ subrepo-hygiene-preflight:
       import path from "node:path";
 
       const MAX_RS_LINES = 800;
+      const WARN_PROD_LINES = 500;
+      const MOD_DECL_RE = /^mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/;
       const EXCLUDED_DIRS = new Set([".git", "target"]);
       const C8_FILES = [
         "tests/tdd_contracts.rs",
@@ -429,8 +431,61 @@ subrepo-hygiene-preflight:
         return violations;
       }
 
+      function splitCfgTopLevel(s) {
+        const parts = [];
+        let depth = 0;
+        let cur = "";
+        for (const c of s) {
+          if (c === "(") depth += 1;
+          else if (c === ")") depth -= 1;
+          if (c === "," && depth === 0) {
+            parts.push(cur);
+            cur = "";
+          } else {
+            cur += c;
+          }
+        }
+        parts.push(cur);
+        return parts;
+      }
+
+      function isTestOnlyCfgAttr(trimmedLine) {
+        if (!trimmedLine.startsWith("#[cfg(") || !trimmedLine.endsWith(")]")) return false;
+        const inner = trimmedLine.slice(6, -2);
+        if (inner === "test") return true;
+        if (!inner.startsWith("all(") || !inner.endsWith(")")) return false;
+        const args = inner.slice(4, -1);
+        let depth = 0;
+        for (const c of args) {
+          if (c === "(") depth += 1;
+          else if (c === ")") depth -= 1;
+          if (depth < 0) return false;
+        }
+        if (depth !== 0) return false;
+        return splitCfgTopLevel(args).some((p) => p.trim() === "test");
+      }
+
+      function countRustProductionLines(lines, fileName) {
+        if (fileName === "tests.rs") return 0;
+        for (let idx = 0; idx < lines.length; idx += 1) {
+          const gate = lines[idx];
+          if (!gate.startsWith("#[cfg(")) continue;
+          if (!isTestOnlyCfgAttr(gate.trim())) continue;
+          for (let nxt = idx + 1; nxt < lines.length; nxt += 1) {
+            const s = lines[nxt].trim();
+            if (!s) continue;
+            if (MOD_DECL_RE.test(s)) return idx;
+            break;
+          }
+        }
+        return lines.length;
+      }
+
       const errors = [];
       const rsFiles = [];
+      let maxProdLines = 0;
+      let maxProdFile = "none";
+      const prodOver500 = [];
 
       function walkRs(dir) {
         if (!fs.existsSync(dir)) return;
@@ -454,12 +509,22 @@ subrepo-hygiene-preflight:
       walkRs(".");
       rsFiles.sort();
 
-      // 1) MR-STRUCT-007 + 全仓全部 .rs 零禁用模式/零测试忽略校验（跨行 + 状态机剥离注释与字面量）
+      // 1) MR-STRUCT-007 + 生产段行数观测（>500 仅观测，MAX_RS_LINES=800 硬阻断不变）+ 全仓全部 .rs 零禁用模式/零测试忽略校验
       for (const rel of rsFiles) {
         const raw = fs.readFileSync(rel, "utf8").replace(/\r\n?/g, "\n");
         const lines = raw.length === 0 ? [] : raw.replace(/\n$/, "").split("\n");
         if (lines.length > MAX_RS_LINES) {
           errors.push(`[MR-STRUCT-007] ${rel} 共 ${lines.length} 行，超过上限 ${MAX_RS_LINES} 行`);
+        }
+        if (rel.startsWith("src/")) {
+          const prodLines = countRustProductionLines(lines, path.basename(rel));
+          if (prodLines > maxProdLines) {
+            maxProdLines = prodLines;
+            maxProdFile = rel;
+          }
+          if (prodLines > WARN_PROD_LINES) {
+            prodOver500.push({ file: rel, productionLines: prodLines });
+          }
         }
         const stripped = stripRustCommentsAndLiterals(raw);
         const normalized = normalizeRawIdentifiers(stripped);
@@ -506,9 +571,33 @@ subrepo-hygiene-preflight:
         }
       }
 
+      const over500Detail =
+        prodOver500.length > 0
+          ? prodOver500.map((item) => `${item.file}(${item.productionLines})`).join(", ")
+          : "none";
+      console.log(
+        `subrepo-hygiene-preflight OBSERVE: max_prod_lines=${maxProdLines} (${maxProdFile}), prod_over_500=${prodOver500.length} [${over500Detail}]`
+      );
+
       if (errors.length > 0) {
         for (const msg of errors) console.error(msg);
         process.exit(1);
       }
-      console.log(`subrepo-hygiene-preflight PASS: rs_files=${rsFiles.length}, c8=${C8_FILES.length}, gitignore=ok, forbidden=0`);
+      console.log(
+        `subrepo-hygiene-preflight PASS: rs_files=${rsFiles.length}, max_prod_lines=${maxProdLines}, prod_over_500=${prodOver500.length}, c8=${C8_FILES.length}, gitignore=ok, forbidden=0`
+      );
       JS
+
+rust-release-bundle:
+  stage: verify
+  extends: .rust-ci-base
+  script:
+    - rustc --version
+    - cargo --version
+    - cargo build --locked --release
+    - bash scripts/package-release.sh --binary target/release/guds-validator --target x86_64-unknown-linux-gnu --out-dir dist
+  artifacts:
+    paths:
+      - dist/*.tar.gz
+      - dist/SHA256SUMS
+    expire_in: 14 days

@@ -1,4 +1,4 @@
-// [INPUT]: 依赖标准库 std::collections、std::path 与同 crate 子模块 cargo_toml、cargo_workspace、deps、deps_cargo、error、evidence、fs_safe、impact、impact_git、impact_graph、json、ownership、registry、release、time_parse、toml_cursor、toml_schema
+// [INPUT]: 依赖标准库 std::collections、std::path 与同 crate 子模块 cargo_toml、cargo_workspace、deps、deps_cargo、error、evidence、evidence_checks、fs_safe、impact、impact_git、impact_graph、json、json_render、ownership、ownership_rules、registry、registry_parse、release、time_parse、toml_cursor、toml_schema、toml_strings
 // [OUTPUT]: 重导出安全限长文件读取 read_utf8_no_symlink / read_contained_utf8_no_symlink / read_json_file / probe_optional_path，导出常量 SCHEMA_VERSION / CHECKER_VERSION / MAX_FILE_BYTES / ALL_VALIDATE_CHECKS、选项结构体及 run_validate / run_impact / run_release_check 顶层校验入口
 // [POS]: guds-validator 的库根与编排门面，解析默认路径、调度各校验子模块、汇总去重发现项并生成与 JS 同构的确定性 ValidationReport
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -22,17 +22,22 @@ pub mod deps;
 mod deps_cargo;
 pub mod error;
 pub mod evidence;
+mod evidence_checks;
 mod fs_safe;
 pub mod impact;
 mod impact_git;
 mod impact_graph;
 pub mod json;
+mod json_render;
 pub mod ownership;
+mod ownership_rules;
 pub mod registry;
+mod registry_parse;
 mod release;
 mod time_parse;
 pub(crate) mod toml_cursor;
 mod toml_schema;
+mod toml_strings;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

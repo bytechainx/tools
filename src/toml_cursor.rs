@@ -1,9 +1,9 @@
-// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `std::collections::BTreeMap` 与 `crate::error::ToolError`。
+// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `std::collections::BTreeMap`、`crate::error::ToolError` 与 `crate::toml_strings::read_toml_str`。
 // [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`TVal`（含迭代 `Drop` 与内联表封口标记）、`Cursor`、`toml_parse_err` 与 `err_key`，提供返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析与内联表不可变性校验方法。
-// [POS]: `guds-validator` 的 TOML 词法游标与值容器底层，被 `crate::cargo_toml`（词法/值解析）与 `crate::toml_schema`（错误构造）单向消费，零反向依赖。
+// [POS]: `guds-validator` 的 TOML 词法游标与值容器底层，单向委托 `crate::toml_strings` 解码字符串字面量，被 `crate::cargo_toml`（词法/值解析）与 `crate::toml_schema`（错误构造）消费。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
-//! Cargo.toml 词法游标与字符串转义解码子模块。
+//! Cargo.toml 词法游标与容器值迭代解析子模块。
 
 use std::collections::BTreeMap;
 
@@ -35,12 +35,6 @@ impl Drop for TVal {
             drain(&mut node, &mut stack);
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StrKind {
-    Single,
-    Multi,
 }
 
 enum Frame {
@@ -336,183 +330,8 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn skip_first_newline(&mut self) {
-        if self.starts("\r\n") {
-            self.p += 2;
-        } else {
-            let _ = self.eat(b'\n');
-        }
-    }
-
-    fn finish_multi_quote(&mut self, q: u8, err: &str) -> Result<Option<usize>, ToolError> {
-        let mut run = 1;
-        while self.b.get(self.p.saturating_add(run)) == Some(&q) {
-            run += 1;
-        }
-        if run < 3 {
-            self.p += run;
-            return Ok(None);
-        }
-        if run <= 5 {
-            return Ok(Some(run - 3));
-        }
-        Err(toml_parse_err(err))
-    }
-
     pub(crate) fn read_str(&mut self) -> Result<String, ToolError> {
-        if self.starts("\"\"\"") {
-            self.p += 3;
-            return self.read_basic(StrKind::Multi);
-        }
-        if self.starts("'''") {
-            self.p += 3;
-            return self.read_literal(StrKind::Multi);
-        }
-        if self.eat(b'"') {
-            return self.read_basic(StrKind::Single);
-        }
-        if self.eat(b'\'') {
-            return self.read_literal(StrKind::Single);
-        }
-        Err(toml_parse_err("Cargo.toml 期望字符串起始引号"))
-    }
-
-    fn read_literal(&mut self, kind: StrKind) -> Result<String, ToolError> {
-        if kind == StrKind::Multi {
-            self.skip_first_newline();
-        }
-        let start = self.p;
-        while let Some(ch) = self.peek() {
-            if kind == StrKind::Multi && ch == b'\'' {
-                let err = "Cargo.toml 多行字面量字符串结尾连续引号超过 5 个";
-                if let Some(extra) = self.finish_multi_quote(b'\'', err)? {
-                    let out = self.slice(start, self.p + extra)?.to_string();
-                    self.p += extra + 3;
-                    return Ok(out);
-                }
-                continue;
-            }
-            if kind == StrKind::Single && ch == b'\'' {
-                let out = self.slice(start, self.p)?.to_string();
-                self.p += 1;
-                return Ok(out);
-            }
-            if kind == StrKind::Single && matches!(ch, b'\n' | b'\r') {
-                return Err(toml_parse_err("Cargo.toml 单行字面量字符串未闭合"));
-            }
-            self.p += 1;
-        }
-        Err(toml_parse_err(if kind == StrKind::Multi {
-            "Cargo.toml 多行字面量字符串未闭合，缺少结束 '''"
-        } else {
-            "Cargo.toml 单行字面量字符串未闭合，缺少结束 '\''"
-        }))
-    }
-
-    fn read_basic(&mut self, kind: StrKind) -> Result<String, ToolError> {
-        if kind == StrKind::Multi {
-            self.skip_first_newline();
-        }
-        let (mut out, mut chunk) = (String::new(), self.p);
-        while let Some(ch) = self.peek() {
-            if kind == StrKind::Multi && ch == b'"' {
-                let err = "Cargo.toml 多行基本字符串结尾连续引号超过 5 个";
-                if let Some(extra) = self.finish_multi_quote(b'"', err)? {
-                    out.push_str(self.slice(chunk, self.p + extra)?);
-                    self.p += extra + 3;
-                    return Ok(out);
-                }
-                continue;
-            }
-            match ch {
-                b'"' if kind == StrKind::Single => {
-                    out.push_str(self.slice(chunk, self.p)?);
-                    self.p += 1;
-                    return Ok(out);
-                }
-                b'\n' | b'\r' if kind == StrKind::Single => {
-                    return Err(toml_parse_err("Cargo.toml 单行基本字符串未闭合"));
-                }
-                b'\\' => {
-                    out.push_str(self.slice(chunk, self.p)?);
-                    self.p += 1;
-                    self.decode_esc(&mut out, kind)?;
-                    chunk = self.p;
-                }
-                _ => self.p += 1,
-            }
-        }
-        Err(toml_parse_err(if kind == StrKind::Multi {
-            "Cargo.toml 多行基本字符串未闭合，缺少结束 \"\"\""
-        } else {
-            "Cargo.toml 单行基本字符串未闭合，缺少结束 '\"'"
-        }))
-    }
-
-    fn decode_esc(&mut self, out: &mut String, kind: StrKind) -> Result<(), ToolError> {
-        let Some(esc) = self.peek() else {
-            return Err(toml_parse_err(
-                "Cargo.toml 字符串末尾存在未完成的转义符 '\\'",
-            ));
-        };
-        if kind == StrKind::Multi && matches!(esc, b' ' | b'\t' | b'\r' | b'\n') {
-            self.skip_hws();
-            if !(self.eat(b'\n') || (self.eat(b'\r') && self.eat(b'\n'))) {
-                return Err(toml_parse_err(
-                    "Cargo.toml 多行字符串续行反斜杠后必须紧跟换行",
-                ));
-            }
-            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                self.p += 1;
-            }
-            return Ok(());
-        }
-        if let Some(ch) = match esc {
-            b'b' => Some('\u{0008}'),
-            b't' => Some('\t'),
-            b'n' => Some('\n'),
-            b'f' => Some('\u{000C}'),
-            b'r' => Some('\r'),
-            b'"' => Some('"'),
-            b'\\' => Some('\\'),
-            _ => None,
-        } {
-            self.p += 1;
-            out.push(ch);
-            return Ok(());
-        }
-        if matches!(esc, b'u' | b'U') {
-            self.p += 1;
-            let end = self.p.saturating_add(if esc == b'u' { 4 } else { 8 });
-            let hex = self.src.get(self.p..end).ok_or_else(|| {
-                toml_parse_err(format!(
-                    "Cargo.toml Unicode 转义 \\{} 位数不足",
-                    char::from(esc)
-                ))
-            })?;
-            let ch = hex
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-                .then(|| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32))
-                .flatten()
-                .ok_or_else(|| {
-                    toml_parse_err(format!(
-                        "Cargo.toml 非法 Unicode 转义 \\{}{hex}",
-                        char::from(esc)
-                    ))
-                })?;
-            out.push(ch);
-            self.p = end;
-            return Ok(());
-        }
-        let bad = self
-            .src
-            .get(self.p..)
-            .and_then(|s| s.chars().next())
-            .map_or_else(|| format!("0x{esc:02X}"), |ch| ch.to_string());
-        Err(toml_parse_err(format!(
-            "Cargo.toml 字符串包含非法转义序列：\\{bad}"
-        )))
+        crate::toml_strings::read_toml_str(self.src, &mut self.p)
     }
 }
 

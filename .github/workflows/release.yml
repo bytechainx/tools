@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选版本号覆盖（默认从 Cargo.toml 解析，例如 0.1.0）"
+        required: false
+        type: string
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            cross: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and reproducible epoch
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cargo_version="$(
+            awk '
+              /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/ { in_pkg = 1; next }
+              /^[[:space:]]*\[/ { in_pkg = 0; next }
+              in_pkg && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*(#.*)?$/ {
+                line = $0
+                sub(/^[[:space:]]*version[[:space:]]*=[[:space:]]*"/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                found = 1
+                exit 0
+              }
+              END { if (!found) exit 1 }
+            ' Cargo.toml
+          )"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "${tag_version}" != "${cargo_version}" ]]; then
+              echo "ERROR: Tag 版本 (${tag_version}) 与 Cargo.toml 版本 (${cargo_version}) 不一致" >&2
+              exit 1
+            fi
+            release_version="${tag_version}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            release_version="${INPUT_VERSION#v}"
+          else
+            release_version="${cargo_version}"
+          fi
+
+          source_date_epoch="$(git log -1 --format=%ct)"
+          {
+            echo "version=${release_version}"
+            echo "source_date_epoch=${source_date_epoch}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install aarch64 cross-linker and QEMU user emulation
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            qemu-user \
+            qemu-user-binfmt
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Package and verify release tarball
+        shell: bash
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          QEMU_LD_PREFIX: ${{ matrix.cross && '/usr/aarch64-linux-gnu' || '' }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-release.sh \
+            --binary "target/${{ matrix.target }}/release/guds-validator" \
+            --target "${{ matrix.target }}" \
+            --out-dir "dist/${{ matrix.target }}" \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload target bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Assemble SHA256SUMS and Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download target bundle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: release-stage
+          merge-multiple: false
+
+      - name: Merge artifacts and verify combined SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist
+          shopt -s nullglob
+          bundle_dirs=(release-stage/bundle-*)
+          if [ "${#bundle_dirs[@]}" -eq 0 ]; then
+            echo "ERROR: 未找到任何目标产物目录" >&2
+            exit 1
+          fi
+
+          for dir in "${bundle_dirs[@]}"; do
+            test -d "$dir"
+            for f in "$dir"/guds-validator-v*; do
+              test -f "$f"
+              cp -p "$f" "release-dist/$(basename "$f")"
+            done
+          done
+
+          LC_ALL=C cat release-stage/bundle-*/SHA256SUMS \
+            | LC_ALL=C sort -k2,2 -u \
+            > release-dist/SHA256SUMS
+
+          test -s release-dist/SHA256SUMS
+          (
+            cd release-dist
+            sha256sum -c SHA256SUMS
+          )
+          ls -la release-dist
+
+      - name: Upload merged release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            release-dist/guds-validator-v*
+            release-dist/SHA256SUMS
