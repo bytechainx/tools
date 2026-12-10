@@ -404,20 +404,21 @@ OUT_DIR_ABS="$(cd -- "$OUT_DIR_NORM" && pwd -P)"
 [ ! -L "$OUT_DIR_ABS" ] || die "输出目录规范路径不允许为符号链接: $OUT_DIR_ABS"
 [ -d "$OUT_DIR_ABS" ] || die "输出目录规范路径不是真实目录: $OUT_DIR_ABS"
 
+STAGED_OUT_DSTS=()
 for artifact_name in "$TARBALL_NAME" "$RAW_BIN_NAME" "SHA256SUMS"; do
   dst="${OUT_DIR_ABS}/${artifact_name}"
-  tmp_dst="${OUT_DIR_ABS}/.guds-release-tmp.$$.${artifact_name}"
   [ ! -L "$dst" ] || die "输出目标路径不允许为符号链接: $dst"
   [ ! -d "$dst" ] || die "输出目标路径不允许为已存在目录: $dst"
+  tmp_dst="$(mktemp "${OUT_DIR_ABS}/.guds-release-tmp.${artifact_name}.XXXXXX")"
   [ ! -L "$tmp_dst" ] || die "同分区临时路径不允许为符号链接: $tmp_dst"
-  [ ! -e "$tmp_dst" ] || die "同分区临时路径已存在: $tmp_dst"
   STAGED_OUT_TMPS+=("$tmp_dst")
+  STAGED_OUT_DSTS+=("$dst")
   cp -p -- "${WORK_OUT_DIR}/${artifact_name}" "$tmp_dst"
 done
 
-for artifact_name in "$TARBALL_NAME" "$RAW_BIN_NAME" "SHA256SUMS"; do
-  dst="${OUT_DIR_ABS}/${artifact_name}"
-  tmp_dst="${OUT_DIR_ABS}/.guds-release-tmp.$$.${artifact_name}"
+for idx in "${!STAGED_OUT_TMPS[@]}"; do
+  tmp_dst="${STAGED_OUT_TMPS[$idx]}"
+  dst="${STAGED_OUT_DSTS[$idx]}"
   [ ! -L "$dst" ] || die "输出目标路径不允许为符号链接: $dst"
   [ ! -d "$dst" ] || die "输出目标路径不允许为已存在目录: $dst"
   mv -f -- "$tmp_dst" "$dst"
