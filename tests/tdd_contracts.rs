@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use guds_validator::deps::{detect_cycles, parse_cargo_deps};
 use guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue};
@@ -270,6 +271,39 @@ extra = ["serde"]
             return Err(format!(
                 "误将非依赖段键 {forbidden} 提取为依赖，实际={deps:?}"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// 9. `parse_cargo_deps` 对深层嵌套 `[`×100+`]`×100、非法多字节转义 `"\中decimalx"` 与未闭合 `"""` 必须在毫秒级安全返回且不泄漏伪依赖。
+#[test]
+fn tdd_parse_cargo_deps_deep_nesting_and_malformed_strings_do_not_hang() -> Result<(), String> {
+    let deep = format!(
+        "[package]\nname = \"k\"\nnest = {}{}\n",
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    let cases = [
+        ("深层嵌套数组", deep.as_str()),
+        (
+            "非法多字节转义",
+            "[package]\nname = \"k\"\ndesc = \"\\中decimalx\"\n",
+        ),
+        (
+            "未闭合多行字符串",
+            "[package]\nname = \"k\"\ndesc = \"\"\"unclosed\n",
+        ),
+    ];
+    for (label, raw) in cases {
+        let started = Instant::now();
+        let deps = parse_cargo_deps(raw);
+        let elapsed = started.elapsed();
+        if elapsed > Duration::from_secs(2) {
+            return Err(format!("{label} 解析耗时异常过长: {elapsed:?}"));
+        }
+        if !deps.is_empty() {
+            return Err(format!("{label} 不应提取出任何伪依赖，实际={deps:?}"));
         }
     }
     Ok(())

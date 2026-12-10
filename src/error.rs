@@ -182,7 +182,10 @@ impl ValidationReport {
 
     /// 将完整报告转换为与 JS 校验器同构的确定性 `JsonValue` 对象。
     ///
-    /// 固定包含：`schema_version`、`checker_version`、`command`、`status`、`summary`、`findings`。
+    /// 固定包含：`schema_version`、`checker_version`、`command`、`status`、`summary`、`findings`；
+    /// 当 `command == "impact"` 时额外在顶层展开与 JS 同构的 `changed_files`、`affected_checks`、
+    /// `affected_subrepos`、`unknown_files`、`fallback_full`、`base_ref`、`head_ref`、`matched_rules`、
+    /// `affected_gates` 与 `all_checks`，同时完整保留 `summary` 兼容。
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert(
@@ -198,6 +201,34 @@ impl ValidationReport {
             JsonValue::Str(self.command.clone()),
         );
         map.insert(String::from("status"), JsonValue::Str(self.status.clone()));
+        if self.command == "impact" {
+            if let Some(summary_map) = self.summary.as_object() {
+                for key in [
+                    "base_ref",
+                    "head_ref",
+                    "changed_files",
+                    "matched_rules",
+                    "affected_checks",
+                    "affected_subrepos",
+                    "affected_gates",
+                    "fallback_full",
+                    "unknown_files",
+                ] {
+                    if let Some(val) = summary_map.get(key) {
+                        map.insert(key.to_string(), val.clone());
+                    }
+                }
+            }
+            map.insert(
+                String::from("all_checks"),
+                JsonValue::Array(
+                    crate::ALL_VALIDATE_CHECKS
+                        .iter()
+                        .map(|&name| JsonValue::Str(name.to_string()))
+                        .collect(),
+                ),
+            );
+        }
         map.insert(String::from("summary"), self.summary.clone());
         map.insert(
             String::from("findings"),
@@ -366,5 +397,45 @@ mod tests {
             ..pass_report
         };
         assert_eq!(err_report.exit_code(), 2);
+
+        let mut impact_summary = BTreeMap::new();
+        impact_summary.insert(
+            String::from("changed_files"),
+            JsonValue::Array(vec![JsonValue::str("type/kernel/src/lib.rs")]),
+        );
+        impact_summary.insert(
+            String::from("affected_checks"),
+            JsonValue::Array(vec![JsonValue::str("ownership")]),
+        );
+        impact_summary.insert(
+            String::from("affected_subrepos"),
+            JsonValue::Array(vec![JsonValue::str("kernel")]),
+        );
+        impact_summary.insert(String::from("unknown_files"), JsonValue::Array(Vec::new()));
+        impact_summary.insert(String::from("fallback_full"), JsonValue::Bool(false));
+        let impact_report = ValidationReport {
+            schema_version: 1,
+            checker_version: String::from(crate::CHECKER_VERSION),
+            command: String::from("impact"),
+            status: String::from("PASS"),
+            findings: Vec::new(),
+            summary: JsonValue::obj(impact_summary),
+        };
+        let impact_json = impact_report.to_json();
+        assert_eq!(
+            impact_json
+                .get("fallback_full")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(impact_json.get("changed_files").is_some());
+        assert!(impact_json.get("affected_checks").is_some());
+        assert!(impact_json.get("affected_subrepos").is_some());
+        assert!(impact_json.get("unknown_files").is_some());
+        assert!(impact_json.get("all_checks").is_some());
+        assert!(impact_json
+            .get("summary")
+            .and_then(|s| s.get("fallback_full"))
+            .is_some());
     }
 }

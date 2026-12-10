@@ -1,25 +1,26 @@
-//! [INPUT]: 依赖 `guds-validator` 独立二进制（`CARGO_BIN_EXE_guds-validator`）、`guds_validator::json::parse_json` 与 `std` 进程/文件系统
-//! [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析、发布预检、工具错误及 7 类高危红队对抗场景的端到端 CLI 集成测试
+//! [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue`、`guds_validator::CHECKER_VERSION` 与 `std` 文件系统/时间库
+//! [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析、发布预检、工具错误及 14 类红队对抗回归场景的端到端 CLI 集成测试
 //! [POS]: `tests/` 下的独立 CLI 黑盒验收测试套件，在隔离临时工作区中端到端验证退出码 0/1/2、安全边界与 JSON 契约
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
-use guds_validator::json::{parse_json, JsonValue};
+use std::fs;
+use std::time::{Duration, Instant};
+
+use guds_validator::json::JsonValue;
 use guds_validator::CHECKER_VERSION;
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+use common::{
+    build_crates_lock, build_evidence, build_matrix, build_ownership, expect_str,
+    expect_tool_error_envelope, finding_codes, run_cli, run_json, summary_field, TempWorkspace,
+    CONTRACTS_REL, EDGE_ROSTER_REL, VALID_COMMIT_SHA,
+};
 
-const CONTRACTS_REL: &str = "specs/features/042-global-unified-data-standard/contracts";
 const OWN_REL: &str =
     "specs/features/042-global-unified-data-standard/contracts/type-ownership-registry.json";
-const EDGE_ROSTER_REL: &str =
-    "specs/features/040-global-eight-unification-type-storage/contracts/edge-roster.json";
 const ALL_CHECKS_SORTED: [&str; 5] = [
     "contracts",
     "dependencies",
@@ -28,199 +29,25 @@ const ALL_CHECKS_SORTED: [&str; 5] = [
     "registry",
 ];
 
-/// 独立临时工作区夹具，离开作用域自动清理全部临时文件。
-#[derive(Debug)]
-struct TempWorkspace {
-    root: PathBuf,
-    cleanup_root: PathBuf,
-}
-
-impl TempWorkspace {
-    fn new(tag: &str) -> Result<Self, String> {
-        let root = next_temp_dir(tag)?;
-        let ws = Self {
-            cleanup_root: root.clone(),
-            root,
-        };
-        ws.seed_valid()?;
-        Ok(ws)
+fn evidence_gate(
+    ws: &TempWorkspace,
+    rel: &str,
+    body: &str,
+    now: Option<&str>,
+    code: i32,
+) -> Result<JsonValue, String> {
+    let p = ws.write_rel(rel, body)?;
+    let mut extra = vec![
+        "--checks",
+        "evidence",
+        "--require-evidence",
+        "--evidence-file",
+        &p,
+    ];
+    if let Some(ts) = now {
+        extra.extend_from_slice(&["--now", ts]);
     }
-
-    fn nested(tag: &str) -> Result<(Self, PathBuf), String> {
-        let outer = next_temp_dir(tag)?;
-        let root = outer.join("workspace");
-        fs::create_dir_all(&root).map_err(|e| format!("创建嵌套工作区失败: {e}"))?;
-        let ws = Self {
-            root,
-            cleanup_root: outer.clone(),
-        };
-        ws.seed_valid()?;
-        Ok((ws, outer))
-    }
-
-    fn root_str(&self) -> Result<&str, String> {
-        self.root
-            .to_str()
-            .ok_or_else(|| String::from("目录非 UTF-8"))
-    }
-
-    fn path_str(&self, rel: &str) -> Result<String, String> {
-        self.root
-            .join(rel)
-            .to_str()
-            .map(String::from)
-            .ok_or_else(|| String::from("路径非 UTF-8"))
-    }
-
-    fn write_rel(&self, rel: &str, content: &str) -> Result<String, String> {
-        let full = self.root.join(rel);
-        if let Some(p) = full.parent() {
-            fs::create_dir_all(p).map_err(|e| format!("创建父目录失败: {e}"))?;
-        }
-        fs::write(&full, content).map_err(|e| format!("写入夹具失败: {e}"))?;
-        self.path_str(rel)
-    }
-
-    fn write_contract(&self, name: &str, content: &str) -> Result<String, String> {
-        self.write_rel(&format!("{CONTRACTS_REL}/{name}"), content)
-    }
-
-    fn json(&self, cmd: &str, extra: &[&str], expect_code: i32) -> Result<JsonValue, String> {
-        let mut args = vec![cmd, "--root", self.root_str()?];
-        args.extend_from_slice(extra);
-        args.push("--json");
-        run_json(&args, expect_code)
-    }
-
-    fn evidence_gate(
-        &self,
-        rel: &str,
-        body: &str,
-        now: Option<&str>,
-        code: i32,
-    ) -> Result<JsonValue, String> {
-        let p = self.write_rel(rel, body)?;
-        let mut extra = vec![
-            "--checks",
-            "evidence",
-            "--require-evidence",
-            "--evidence-file",
-            &p,
-        ];
-        if let Some(ts) = now {
-            extra.extend_from_slice(&["--now", ts]);
-        }
-        self.json("validate", &extra, code)
-    }
-
-    fn seed_valid(&self) -> Result<(), String> {
-        self.write_rel("crates.lock.json", &build_crates_lock(&[]))?;
-        self.write_rel(
-            EDGE_ROSTER_REL,
-            r#"{"schema_version":1,"infra_crates":["redisx"],"type_crates":["kernel","decimalx","temporal","domainx"],"edges":[{"edge_id":"E-01","from_repo":"domainx","to_repo":"temporal","admission_status":"ADMITTED","authorized":true}]}"#,
-        )?;
-        self.write_contract("acceptance-matrix.json", &build_matrix("PASS"))?;
-        self.write_contract(
-            "type-ownership-registry.json",
-            &build_ownership(&[
-                ("EntityId", "kernel", "type/kernel"),
-                ("Decimal", "decimalx", "type/decimalx"),
-                ("EpochNanos", "temporal", "type/temporal"),
-                ("Price", "domainx", "type/domainx"),
-            ]),
-        )?;
-        for (name, body) in BASE_CONTRACTS {
-            self.write_contract(name, body)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.cleanup_root);
-    }
-}
-
-fn next_temp_dir(tag: &str) -> Result<PathBuf, String> {
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "guds-validator-test-{}-{seq}-{tag}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    Ok(dir)
-}
-
-fn run_cli(args: &[&str]) -> Result<(i32, String, String), String> {
-    let out = Command::new(env!("CARGO_BIN_EXE_guds-validator"))
-        .args(args)
-        .output()
-        .map_err(|e| format!("启动 guds-validator 失败: {e}"))?;
-    let code = out
-        .status
-        .code()
-        .ok_or_else(|| String::from("进程无退出码"))?;
-    let stdout = String::from_utf8(out.stdout).map_err(|e| format!("stdout 非 UTF-8: {e}"))?;
-    let stderr = String::from_utf8(out.stderr).map_err(|e| format!("stderr 非 UTF-8: {e}"))?;
-    Ok((code, stdout, stderr))
-}
-
-fn run_json(args: &[&str], expected_code: i32) -> Result<JsonValue, String> {
-    let (code, stdout, stderr) = run_cli(args)?;
-    if code != expected_code {
-        return Err(format!(
-            "命令 {args:?} 退出码期望 {expected_code}，实际 {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        ));
-    }
-    let text = if stdout.trim().is_empty() {
-        stderr.as_str()
-    } else {
-        stdout.as_str()
-    };
-    parse_json(text).map_err(|e| format!("命令 {args:?} 解析 JSON 失败: {e}\n原始输出:\n{text}"))
-}
-
-fn expect_str(doc: &JsonValue, key: &str, expected: &str) -> Result<(), String> {
-    let actual = doc.get(key).and_then(JsonValue::as_str);
-    if actual != Some(expected) {
-        return Err(format!("字段 {key} 期望 {expected:?}，实际 {actual:?}"));
-    }
-    Ok(())
-}
-
-fn expect_tool_error_envelope(doc: &JsonValue, expected_cmd: &str) -> Result<(), String> {
-    if doc.get("schema_version").and_then(JsonValue::as_i64) != Some(1) {
-        return Err(format!("工具错误缺少 schema_version=1: {doc:?}"));
-    }
-    expect_str(doc, "checker_version", CHECKER_VERSION)?;
-    expect_str(doc, "command", expected_cmd)?;
-    expect_str(doc, "status", "ERROR")?;
-    if doc
-        .get("error")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .trim()
-        .is_empty()
-    {
-        return Err(format!("工具错误缺少非空 error: {doc:?}"));
-    }
-    if !finding_codes(doc)?.is_empty() {
-        return Err(format!("工具错误 findings 必须为空: {doc:?}"));
-    }
-    Ok(())
-}
-
-fn finding_codes(doc: &JsonValue) -> Result<Vec<String>, String> {
-    let arr = doc
-        .get("findings")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| String::from("报告缺少 findings 数组"))?;
-    Ok(arr
-        .iter()
-        .filter_map(|i| i.get("code").and_then(JsonValue::as_str))
-        .map(String::from)
-        .collect())
+    ws.json("validate", &extra, code)
 }
 
 fn expect_code(doc: &JsonValue, expected: &str) -> Result<(), String> {
@@ -239,12 +66,6 @@ fn expect_code_prefix(doc: &JsonValue, prefix: &str) -> Result<(), String> {
     } else {
         Err(format!("未命中前缀 {prefix}，实际={codes:?}"))
     }
-}
-
-fn summary_field<'a>(doc: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-    doc.get("summary")
-        .and_then(|s| s.get(key))
-        .or_else(|| doc.get(key))
 }
 
 fn summary_bool(doc: &JsonValue, key: &str) -> Result<bool, String> {
@@ -276,6 +97,26 @@ fn expect_checks_eq(doc: &JsonValue, expected: &[&str]) -> Result<(), String> {
             "affected_checks 期望 {expected:?}，实际={actual:?}"
         ))
     }
+}
+
+fn scan_deps(ws: &TempWorkspace, code: i32) -> Result<JsonValue, String> {
+    ws.json(
+        "validate",
+        &["--checks", "dependencies", "--scan-cargo"],
+        code,
+    )
+}
+
+fn expect_fallback_full(doc: &JsonValue, unknown: Option<&str>) -> Result<(), String> {
+    expect_str(doc, "status", "PASS")?;
+    if !summary_bool(doc, "fallback_full")? {
+        return Err(format!("期望 fallback_full == true，输出={doc:?}"));
+    }
+    if let Some(u) = unknown {
+        summary_has(doc, "unknown_files", u)?;
+    }
+    summary_has(doc, "affected_subrepos", "*")?;
+    expect_checks_eq(doc, &ALL_CHECKS_SORTED)
 }
 
 /// 1. 正例：`validate --json` 在完整合法临时工作区返回 exit 0、`status == "PASS"` 且 `findings` 为空。
@@ -340,7 +181,9 @@ fn negative_dependency_cycle_with_scan_cargo_fails() -> Result<(), String> {
     ];
     ws.write_rel("crates.lock.json", &build_crates_lock(&extra))?;
     for (name, dep) in [("alpha", "beta"), ("beta", "gamma"), ("gamma", "alpha")] {
-        let toml = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n");
+        let toml = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n"
+        );
         ws.write_rel(&format!("crates/{name}/Cargo.toml"), &toml)?;
     }
     expect_code(
@@ -353,9 +196,12 @@ fn negative_dependency_cycle_with_scan_cargo_fails() -> Result<(), String> {
 #[test]
 fn negative_evidence_missing_stale_and_invalid_result_fail() -> Result<(), String> {
     let ws = TempWorkspace::new("evidence")?;
-    let missing = ws.path_str("missing-evidence.json")?;
+    let missing_path = ws.root().join("missing-evidence.json");
+    let missing = missing_path
+        .to_str()
+        .ok_or_else(|| String::from("缺失证据路径非 UTF-8"))?;
     expect_code(
-        &ws.json("validate", &["--evidence-file", &missing], 1)?,
+        &ws.json("validate", &["--evidence-file", missing], 1)?,
         "GUDS.EVIDENCE.MISSING",
     )?;
     expect_code(
@@ -367,19 +213,13 @@ fn negative_evidence_missing_stale_and_invalid_result_fail() -> Result<(), Strin
         "stale.json",
         &build_evidence("PASS", 0, "2026-12-09T00:00:02.000Z", "FRESH"),
     )?;
-    expect_code(
-        &ws.json(
-            "validate",
-            &[
-                "--evidence-file",
-                &stale,
-                "--now",
-                "2026-12-10T00:00:00.000Z",
-            ],
-            1,
-        )?,
-        "GUDS.EVIDENCE.STALE",
-    )?;
+    let stale_args = [
+        "--evidence-file",
+        &stale,
+        "--now",
+        "2026-12-10T00:00:00.000Z",
+    ];
+    expect_code(&ws.json("validate", &stale_args, 1)?, "GUDS.EVIDENCE.STALE")?;
 
     let bad = ws.write_rel(
         "invalid.json",
@@ -410,13 +250,7 @@ fn impact_narrow_mapping_and_unknown_path_fail_closed() -> Result<(), String> {
         "macro_data/README.md",
     ] {
         let unknown = ws.json("impact", &["--files", bad_path], 0)?;
-        if !summary_bool(&unknown, "fallback_full")? {
-            return Err(format!(
-                "{bad_path} 期望 fallback_full == true，输出={unknown:?}"
-            ));
-        }
-        summary_has(&unknown, "unknown_files", bad_path)?;
-        expect_checks_eq(&unknown, &ALL_CHECKS_SORTED)?;
+        expect_fallback_full(&unknown, Some(bad_path))?;
     }
     Ok(())
 }
@@ -427,31 +261,31 @@ fn release_check_not_ready_and_advisory_mode() -> Result<(), String> {
     let ws = TempWorkspace::new("release-check")?;
     ws.write_contract("acceptance-matrix.json", &build_matrix("NOT_RUN"))?;
 
-    let strict = ws.json("release-check", &[], 1)?;
-    expect_str(&strict, "status", "NOT_READY")?;
-    expect_code(&strict, "GUDS.RELEASE.NOT_READY")?;
-
-    let adv = ws.json("release-check", &["--advisory"], 0)?;
-    expect_str(&adv, "status", "NOT_READY")?;
-    expect_code(&adv, "GUDS.RELEASE.NOT_READY")?;
+    let check_nr = |extra: &[&str], exit: i32, finding: &str| -> Result<JsonValue, String> {
+        let doc = ws.json("release-check", extra, exit)?;
+        expect_str(&doc, "status", "NOT_READY")?;
+        expect_code(&doc, finding)?;
+        Ok(doc)
+    };
+    check_nr(&[], 1, "GUDS.RELEASE.NOT_READY")?;
+    let adv = check_nr(&["--advisory"], 0, "GUDS.RELEASE.NOT_READY")?;
     if summary_field(&adv, "readiness").and_then(JsonValue::as_str) != Some("NOT_READY") {
         return Err(format!("advisory 须标注 readiness=NOT_READY，实际={adv:?}"));
     }
 
-    let extra = build_matrix("PASS").replace("]}", r#",{"id":"FAKE-1","status":"PASS"}]}"#);
-    ws.write_contract("acceptance-matrix.json", &extra)?;
-    let extra_doc = ws.json("release-check", &[], 1)?;
-    expect_str(&extra_doc, "status", "NOT_READY")?;
-    expect_code(&extra_doc, "GUDS.MATRIX.UNKNOWN_ID")?;
-
-    let top_in_prog = build_matrix("PASS").replace(
-        r#""schema_version":1,"#,
-        r#""schema_version":1,"status":"IN_PROGRESS","#,
+    let extra = build_matrix("PASS").replacen(
+        "]}\n",
+        r#",{"id":"FAKE-1","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
+        1,
     );
+    ws.write_contract("acceptance-matrix.json", &extra)?;
+    check_nr(&[], 1, "GUDS.MATRIX.UNKNOWN_ID")?;
+
+    let top_in_prog =
+        build_matrix("PASS").replacen(r#""status":"READY""#, r#""status":"IN_PROGRESS""#, 1);
     ws.write_contract("acceptance-matrix.json", &top_in_prog)?;
-    let top_doc = ws.json("release-check", &[], 1)?;
-    expect_str(&top_doc, "status", "NOT_READY")?;
-    expect_code(&top_doc, "GUDS.RELEASE.NOT_READY")
+    check_nr(&[], 1, "GUDS.RELEASE.NOT_READY")?;
+    Ok(())
 }
 
 /// 8. 工具错误与元开关：未知子命令、空参数、重复选项、注入与未知选项均返回 exit 2 及统一 `ERROR` JSON 信封。
@@ -459,36 +293,32 @@ fn release_check_not_ready_and_advisory_mode() -> Result<(), String> {
 fn tool_errors_and_meta_flags_conform_to_contract() -> Result<(), String> {
     let ws = TempWorkspace::new("tool-errors")?;
     let root = ws.root_str()?;
-    let missing_sub = run_json(&["--json"], 2)?;
-    if !matches!(missing_sub.get("command"), Some(JsonValue::Null))
-        || missing_sub.get("status").and_then(JsonValue::as_str) != Some("ERROR")
-    {
-        return Err(format!(
-            "缺子命令 --json 必须返回 command=null 且 status=ERROR，实际={missing_sub:?}"
-        ));
-    }
-    for (cmd, args) in [
-        ("unknown-cmd", &["unknown-cmd", "--json"][..]),
-        ("validate", &["validate", "--root", "", "--json"][..]),
+    expect_tool_error_envelope(&run_json(&["--json"], 2)?, None)?;
+    let raw_cases: [(&str, &[&str]); 4] = [
+        ("unknown-cmd", &["unknown-cmd", "--json"]),
+        ("validate", &["validate", "--root", "", "--json"]),
         (
             "validate",
-            &["validate", "--root", root, "--root", root, "--json"][..],
+            &["validate", "--root", root, "--root", root, "--json"],
         ),
         (
             "validate",
-            &["validate", "--root", root, "--json", "--json"][..],
+            &["validate", "--root", root, "--json", "--json"],
         ),
-    ] {
-        expect_tool_error_envelope(&run_json(args, 2)?, cmd)?;
+    ];
+    for (cmd, args) in raw_cases {
+        expect_tool_error_envelope(&run_json(args, 2)?, Some(cmd))?;
     }
-    for (cmd, extra) in [
-        ("impact", &["--base", "-rf"][..]),
-        ("impact", &["--base", "HEAD..main"][..]),
-        ("impact", &["--files", ""][..]),
-        ("validate", &["--checks", ""][..]),
-        ("validate", &["--bogus"][..]),
-    ] {
-        expect_tool_error_envelope(&ws.json(cmd, extra, 2)?, cmd)?;
+    let sub_cases: [(&str, &[&str]); 6] = [
+        ("impact", &["--base", "-rf"]),
+        ("impact", &["--base", "HEAD..main"]),
+        ("impact", &["--files", ""]),
+        ("impact", &["--files", "a", "--base", "main"]),
+        ("validate", &["--checks", ""]),
+        ("validate", &["--bogus"]),
+    ];
+    for (cmd, extra) in sub_cases {
+        expect_tool_error_envelope(&ws.json(cmd, extra, 2)?, Some(cmd))?;
     }
 
     let (v_code, v_out, _) = run_cli(&["--version"])?;
@@ -508,7 +338,7 @@ fn tool_errors_and_meta_flags_conform_to_contract() -> Result<(), String> {
     Ok(())
 }
 
-/// 9. 红队对抗（越权跨仓边与 FL-01 禁止边）：未授权 `X -> type/*` 命中 `GUDS.DEPENDENCY.UNAUTHORIZED`，`infra -> type/*` 命中 `GUDS.DEPENDENCY.FORBIDDEN`。
+/// 9. 红队对抗（越权跨仓边与 FL-01 禁止边）：未授权 `X -> type/*` 命中 `UNAUTHORIZED`，`infra -> type/*` 命中 `FORBIDDEN`。
 #[test]
 fn redteam_unauthorized_cross_repo_edge_and_fl01_forbidden_fail() -> Result<(), String> {
     let ws = TempWorkspace::new("redteam-unauth-edge")?;
@@ -518,21 +348,21 @@ fn redteam_unauthorized_cross_repo_edge_and_fl01_forbidden_fail() -> Result<(), 
     )?;
     ws.write_rel(
         "type/domainx/Cargo.toml",
-        "[package]\nname = \"domainx\"\nversion = \"0.1.0\"\n\n[dependencies]\ntemporal = { path = \"../temporal\" }\n",
+        "[package]\nname = \"domainx\"\nversion = \"0.1.0\"\n[dependencies]\ntemporal = { path = \"../temporal\" }\n",
     )?;
     ws.write_rel(
         "market_data/exchange_adapter/Cargo.toml",
-        "[package]\nname = \"exchange_adapter\"\nversion = \"0.1.0\"\n\n[dependencies]\ndecimalx = { path = \"../../type/decimalx\" }\n",
+        "[package]\nname = \"exchange_adapter\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../type/decimalx\" }\n",
     )?;
-    let unauth = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
+    let unauth = scan_deps(&ws, 1)?;
     expect_str(&unauth, "status", "FAIL")?;
     expect_code(&unauth, "GUDS.DEPENDENCY.UNAUTHORIZED")?;
 
     ws.write_rel(
         "infra/redisx/Cargo.toml",
-        "[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n\n[dependencies]\ndecimalx = { path = \"../../type/decimalx\" }\n",
+        "[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../type/decimalx\" }\n",
     )?;
-    let fl01 = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
+    let fl01 = scan_deps(&ws, 1)?;
     expect_str(&fl01, "status", "FAIL")?;
     expect_code(&fl01, "GUDS.DEPENDENCY.FORBIDDEN")
 }
@@ -544,27 +374,28 @@ fn redteam_parent_dir_symlink_traversal_blocked_exit_2() -> Result<(), String> {
     {
         let (ws, outer) = TempWorkspace::nested("redteam-parent-symlink")?;
         let outside_contracts = outer.join("outside-contracts");
-        let real_contracts = ws.root.join(CONTRACTS_REL);
+        let real_contracts = ws.root().join(CONTRACTS_REL);
         fs::rename(&real_contracts, &outside_contracts)
             .map_err(|e| format!("移动契约目录到仓外失败: {e}"))?;
         std::os::unix::fs::symlink(&outside_contracts, &real_contracts)
             .map_err(|e| format!("创建父目录符号链接失败: {e}"))?;
 
-        let val_doc = ws.json("validate", &[], 2)?;
-        expect_tool_error_envelope(&val_doc, "validate")?;
-        let rel_doc = ws.json("release-check", &[], 2)?;
-        expect_tool_error_envelope(&rel_doc, "release-check")?;
+        expect_tool_error_envelope(&ws.json("validate", &[], 2)?, Some("validate"))?;
+        expect_tool_error_envelope(&ws.json("release-check", &[], 2)?, Some("release-check"))?;
 
-        let dangling_dir = ws.root.join("dangling_ev_dir");
+        let dangling_dir = ws.root().join("dangling_ev_dir");
         std::os::unix::fs::symlink(outer.join("never-created"), &dangling_dir)
             .map_err(|e| format!("创建悬空父目录软链失败: {e}"))?;
-        let dangling_ev = ws.path_str("dangling_ev_dir/ev.json")?;
+        let dangling_ev_path = dangling_dir.join("ev.json");
+        let dangling_ev = dangling_ev_path
+            .to_str()
+            .ok_or_else(|| String::from("悬空证据路径非 UTF-8"))?;
         let ev_doc = ws.json(
             "validate",
-            &["--checks", "evidence", "--evidence-file", &dangling_ev],
+            &["--checks", "evidence", "--evidence-file", dangling_ev],
             2,
         )?;
-        expect_tool_error_envelope(&ev_doc, "validate")?;
+        expect_tool_error_envelope(&ev_doc, Some("validate"))?;
     }
     Ok(())
 }
@@ -577,7 +408,7 @@ fn redteam_crates_lock_path_traversal_blocked_exit_2() -> Result<(), String> {
     fs::create_dir_all(&outside_dir).map_err(|e| format!("创建仓外目录失败: {e}"))?;
     fs::write(
         outside_dir.join("Cargo.toml"),
-        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n\n[dependencies]\ndecimalx = \"0.1\"\n",
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = \"0.1\"\n",
     )
     .map_err(|e| format!("写入仓外 Cargo.toml 失败: {e}"))?;
 
@@ -585,69 +416,55 @@ fn redteam_crates_lock_path_traversal_blocked_exit_2() -> Result<(), String> {
         "crates.lock.json",
         &build_crates_lock(&[("outside", "../outside")]),
     )?;
-    let doc = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 2)?;
-    expect_tool_error_envelope(&doc, "validate")
+    expect_tool_error_envelope(&scan_deps(&ws, 2)?, Some("validate"))
 }
 
 /// 12. 红队对抗（`--scan-cargo` 零清单）：工作区含 0 个 `Cargo.toml` 时必须 fail-closed 返回 exit 1。
 #[test]
 fn redteam_scan_cargo_zero_manifests_fail_closed_exit_1() -> Result<(), String> {
     let ws = TempWorkspace::new("redteam-scan-cargo-zero")?;
-    let doc = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
+    let doc = scan_deps(&ws, 1)?;
     expect_str(&doc, "status", "FAIL")?;
     expect_code_prefix(&doc, "GUDS.DEPENDENCY.")
 }
 
-/// 13. 红队对抗（证据实盘门禁）：`FAIL`、`STALE`、无过期、`+08:00` 过期、`NOT_APPLICABLE` 与非法 SHA 均须阻断。
+/// 13. 红队对抗（证据实盘门禁）：`FAIL`、`STALE`、无过期、`+08:00` 过期、`NOT_APPLICABLE`、非法 SHA 与缺失 SHA 均须阻断。
 #[test]
-fn redteam_evidence_fail_stale_no_expiry_and_tz_offset_expired_blocked() -> Result<(), String> {
+fn redteam_evidence_fail_stale_no_expiry_tz_and_missing_sha_blocked() -> Result<(), String> {
     let ws = TempWorkspace::new("redteam-evidence")?;
     let now = Some("2026-12-10T00:00:00Z");
-    let ok = ws.evidence_gate(
-        "fresh.json",
-        &build_evidence("PASS", 0, "2099-12-31T23:59:59Z", "FRESH"),
-        now,
-        0,
+    let fresh = build_evidence("PASS", 0, "2099-12-31T23:59:59Z", "FRESH");
+    expect_str(
+        &evidence_gate(&ws, "fresh.json", &fresh, now, 0)?,
+        "status",
+        "PASS",
     )?;
-    expect_str(&ok, "status", "PASS")?;
 
-    let no_exp = r#"{"schema":"ci-check-evidence/v1","check_id":"guds-contracts-check","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","summary":{"guds_freshness_status":"FRESH"}}"#;
+    let ev_fail = build_evidence("FAIL", 1, "2099-12-31T23:59:59Z", "FRESH");
+    let ev_stale = build_evidence("FAIL", 1, "2099-12-31T23:59:59Z", "STALE");
+    let ev_tz = build_evidence("PASS", 0, "2026-12-10T01:00:00+08:00", "FRESH");
+    let no_exp = format!(
+        "{{\"schema\":\"ci-check-evidence/v1\",\"check_id\":\"guds-contracts-check\",\"result\":\"PASS\",\"exit_code\":0,\"commit_sha\":\"{VALID_COMMIT_SHA}\",\"started_at\":\"2026-12-08T00:00:00Z\",\"finished_at\":\"2026-12-08T00:00:02Z\",\"summary\":{{\"guds_freshness_status\":\"FRESH\"}}}}"
+    );
     let na_bad = r#"{"schema":"ci-check-evidence/v1","check_id":"guds-contracts-check","result":"NOT_APPLICABLE","exit_code":0,"approval_ref":"DDR-057","commit_sha":"ABCDEF0123456789abcdef0123456789abcdef01","started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-12-31T23:59:59Z","summary":{"guds_freshness_status":"FRESH","valid_until":"2099-12-31T23:59:59Z"}}"#;
-    for (rel, body, ts, code) in [
-        (
-            "fail.json",
-            build_evidence("FAIL", 1, "2099-12-31T23:59:59Z", "FRESH"),
-            now,
-            "GUDS.EVIDENCE.INVALID",
-        ),
-        (
-            "stale-no-now.json",
-            build_evidence("FAIL", 1, "2099-12-31T23:59:59Z", "STALE"),
-            None,
-            "GUDS.EVIDENCE.STALE",
-        ),
-        (
-            "no-expiry.json",
-            no_exp.to_string(),
-            now,
-            "GUDS.EVIDENCE.MISSING_EXPIRY",
-        ),
-        (
-            "tz-expired.json",
-            build_evidence("PASS", 0, "2026-12-10T01:00:00+08:00", "FRESH"),
-            now,
-            "GUDS.EVIDENCE.STALE",
-        ),
-        (
-            "na-bad-sha.json",
-            na_bad.to_string(),
-            now,
-            "GUDS.EVIDENCE.INVALID",
-        ),
-    ] {
-        expect_code(&ws.evidence_gate(rel, &body, ts, 1)?, code)?;
-    }
-    Ok(())
+    let reject = |rel: &str, body: &str, ts: Option<&str>, code: &str| -> Result<(), String> {
+        expect_code(&evidence_gate(&ws, rel, body, ts, 1)?, code)
+    };
+    reject("fail.json", &ev_fail, now, "GUDS.EVIDENCE.INVALID")?;
+    reject("stale-no-now.json", &ev_stale, None, "GUDS.EVIDENCE.STALE")?;
+    reject(
+        "no-expiry.json",
+        &no_exp,
+        now,
+        "GUDS.EVIDENCE.MISSING_EXPIRY",
+    )?;
+    reject("tz-expired.json", &ev_tz, now, "GUDS.EVIDENCE.STALE")?;
+    reject("na-bad-sha.json", na_bad, now, "GUDS.EVIDENCE.INVALID")?;
+
+    let no_sha = r#"{"schema":"ci-check-evidence/v1","check_id":"guds-contracts-check","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-12-31T23:59:59Z","summary":{"guds_freshness_status":"FRESH","valid_until":"2099-12-31T23:59:59Z"}}"#;
+    let missing_sha_doc = evidence_gate(&ws, "no-sha.json", no_sha, now, 1)?;
+    expect_str(&missing_sha_doc, "status", "FAIL")?;
+    expect_code_prefix(&missing_sha_doc, "GUDS.EVIDENCE.")
 }
 
 /// 14. 红队对抗（截断验收矩阵）：仅含 1 项 `PASS` 的矩阵在 `release-check` 中绝不放行 `READY`（exit 1）。
@@ -655,8 +472,8 @@ fn redteam_evidence_fail_stale_no_expiry_and_tz_offset_expired_blocked() -> Resu
 fn redteam_truncated_acceptance_matrix_never_ready_exit_1() -> Result<(), String> {
     let ws = TempWorkspace::new("redteam-trunc-matrix")?;
     for payload in [
-        r#"{"schema_version":1,"items":[{"id":"AC-001","status":"PASS"}]}"#,
-        r#"{"schema_version":1,"items":[{"id":"FAKE-1","status":"PASS"}]}"#,
+        r#"{"schema_version":1,"status":"READY","items":[{"id":"AC-001","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
+        r#"{"schema_version":1,"status":"READY","items":[{"id":"FAKE-1","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
     ] {
         ws.write_contract("acceptance-matrix.json", payload)?;
         let doc = ws.json("release-check", &[], 1)?;
@@ -680,15 +497,7 @@ fn redteam_impact_path_traversal_triggers_fallback_full() -> Result<(), String> 
         "specs/features/042-global-unified-data-standard/../../../etc/passwd",
         "changelogs/../crates.lock.json",
     ] {
-        let doc = ws.json("impact", &["--files", path], 0)?;
-        expect_str(&doc, "status", "PASS")?;
-        if !summary_bool(&doc, "fallback_full")? {
-            return Err(format!(
-                "穿越路径 {path} 必须触发 fallback_full=true: {doc:?}"
-            ));
-        }
-        summary_has(&doc, "affected_subrepos", "*")?;
-        expect_checks_eq(&doc, &ALL_CHECKS_SORTED)?;
+        expect_fallback_full(&ws.json("impact", &["--files", path], 0)?, None)?;
     }
     Ok(())
 }
@@ -696,40 +505,37 @@ fn redteam_impact_path_traversal_triggers_fallback_full() -> Result<(), String> 
 /// 16. 红队对抗（TOML 点分键、`[workspace].members` 绕过与 `owner/repo#123` AC-17 卫生拦截）。
 #[test]
 fn redteam_cargo_dotted_workspace_members_and_ac17_org_repo_refs() -> Result<(), String> {
-    let bypasses: [(&str, &[(&str, &str)]); 3] = [
-        (
-            "redteam-root-dotted",
-            &[(
-                "infra/redisx/Cargo.toml",
-                "dependencies.decimalx = { path = \"../../type/decimalx\" }\n[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n",
-            )],
-        ),
-        (
-            "redteam-target-dotted",
-            &[(
-                "infra/redisx/Cargo.toml",
-                "[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n[target.'cfg(all())']\ndependencies.decimalx = { path = \"../../type/decimalx\" }\n",
-            )],
-        ),
-        (
-            "redteam-ws-members",
-            &[
-                ("infra/redisx/Cargo.toml", "[workspace]\nmembers = [\"crates/sub\"]\n"),
-                (
-                    "infra/redisx/crates/sub/Cargo.toml",
-                    "[package]\nname = \"redisx-sub\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../../type/decimalx\" }\n",
-                ),
-            ],
-        ),
-    ];
-    for (tag, files) in bypasses {
+    let check_fl01 = |tag: &str, files: &[(&str, &str)]| -> Result<(), String> {
         let ws = TempWorkspace::new(tag)?;
         for &(rel, body) in files {
             ws.write_rel(rel, body)?;
         }
-        let doc = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 1)?;
-        expect_code(&doc, "GUDS.DEPENDENCY.FORBIDDEN")?;
-    }
+        expect_code(&scan_deps(&ws, 1)?, "GUDS.DEPENDENCY.FORBIDDEN")
+    };
+    check_fl01(
+        "redteam-root-dotted",
+        &[(
+            "infra/redisx/Cargo.toml",
+            "dependencies.decimalx = { path = \"../../type/decimalx\" }\n[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n",
+        )],
+    )?;
+    check_fl01(
+        "redteam-target-dotted",
+        &[(
+            "infra/redisx/Cargo.toml",
+            "[package]\nname = \"redisx\"\nversion = \"0.1.0\"\n[target.'cfg(all())']\ndependencies.decimalx = { path = \"../../type/decimalx\" }\n",
+        )],
+    )?;
+    check_fl01(
+        "redteam-ws-members",
+        &[
+            ("infra/redisx/Cargo.toml", "[workspace]\nmembers = [\"crates/sub\"]\n"),
+            (
+                "infra/redisx/crates/sub/Cargo.toml",
+                "[package]\nname = \"redisx-sub\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../../type/decimalx\" }\n",
+            ),
+        ],
+    )?;
 
     let ws = TempWorkspace::new("redteam-ac17-org-repo")?;
     for bad_ref in [
@@ -748,76 +554,90 @@ fn redteam_cargo_dotted_workspace_members_and_ac17_org_repo_refs() -> Result<(),
     Ok(())
 }
 
-fn build_crates_lock(extra: &[(&str, &str)]) -> String {
-    let base = [
-        ("kernel", "type/kernel"),
-        ("decimalx", "type/decimalx"),
-        ("temporal", "type/temporal"),
-        ("domainx", "type/domainx"),
-        ("redisx", "infra/redisx"),
-    ];
-    let rows: Vec<String> = base
-        .iter()
-        .chain(extra.iter())
-        .map(|(n, p)| format!("{{\"name\":\"{n}\",\"path\":\"{p}\",\"kind\":\"crate\"}}"))
-        .collect();
-    format!("{{\"schema_version\":1,\"repos\":[{}]}}\n", rows.join(","))
+/// 17. 红队对抗（`Cargo.toml` 深层嵌套 DoS、非法多字节转义/未闭合 `"""` 与 `[workspace].exclude` 跳过）。
+#[test]
+fn redteam_cargo_deep_nesting_malformed_escape_and_workspace_exclude() -> Result<(), String> {
+    let ws = TempWorkspace::new("redteam-toml-hardening")?;
+    let nested = format!(
+        "[package]\nname = \"kernel\"\nversion = \"0.1.0\"\nnest = {}{}\n",
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    ws.write_rel("type/kernel/Cargo.toml", &nested)?;
+    let started = Instant::now();
+    let nest_doc = scan_deps(&ws, 2)?;
+    let elapsed = started.elapsed();
+    if elapsed > Duration::from_secs(5) {
+        return Err(format!("深层嵌套 Cargo.toml 解析耗时过长: {elapsed:?}"));
+    }
+    expect_tool_error_envelope(&nest_doc, Some("validate"))?;
+
+    for payload in [
+        "[package]\nname = \"kernel\"\ndesc = \"\\中decimalx\"\n",
+        "[package]\nname = \"kernel\"\ndesc = \"\"\"unclosed\n",
+    ] {
+        ws.write_rel("type/kernel/Cargo.toml", payload)?;
+        expect_tool_error_envelope(&scan_deps(&ws, 2)?, Some("validate"))?;
+    }
+
+    let ws_exc = TempWorkspace::new("redteam-ws-exclude")?;
+    ws_exc.write_rel(
+        "infra/redisx/Cargo.toml",
+        "[workspace]\nmembers = [\"*\"]\nexclude = [\"excluded_sub\"]\n",
+    )?;
+    ws_exc.write_rel(
+        "infra/redisx/included_sub/Cargo.toml",
+        "[package]\nname = \"redisx-included\"\nversion = \"0.1.0\"\n",
+    )?;
+    ws_exc.write_rel(
+        "infra/redisx/excluded_sub/Cargo.toml",
+        "[package]\nname = \"redisx-excluded\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../../type/decimalx\" }\n",
+    )?;
+    expect_str(&scan_deps(&ws_exc, 0)?, "status", "PASS")
 }
 
-fn build_ownership(entries: &[(&str, &str, &str)]) -> String {
-    let rows: Vec<String> = entries.iter().map(|(ty, c, p)| format!("{{\"type_name\":\"{ty}\",\"owner_crate\":\"{c}\",\"owner_path\":\"{p}\",\"layer\":\"type\",\"status\":\"ACTIVE\",\"authority_ref\":\"docs/decisions/DDR-057.md\"}}")).collect();
-    format!(
-        "{{\"schema_version\":1,\"entries\":[{}]}}\n",
-        rows.join(",")
+/// 18. 红队对抗（`impact`：`market_data/README.md` 防误命中、`type/kernel` 反向传递闭包与 `--files/--base` 互斥）。
+#[test]
+fn redteam_impact_readme_reverse_closure_and_mutex_flags() -> Result<(), String> {
+    let ws = TempWorkspace::new("redteam-impact-hardening")?;
+    ws.write_rel(
+        "crates.lock.json",
+        &build_crates_lock(&[
+            ("market_data.rs", "market_data.rs"),
+            ("binance", "market_data/binance.rs"),
+        ]),
+    )?;
+    let md_doc = ws.json("impact", &["--files", "market_data/README.md"], 0)?;
+    expect_fallback_full(&md_doc, Some("market_data/README.md"))?;
+
+    ws.write_rel(
+        EDGE_ROSTER_REL,
+        r#"{"schema_version":1,"policy_version":"type-unification-edges/v1","infra_crates":["redisx"],"type_crates":["kernel","decimalx","temporal","domainx"],"edges":[{"edge_id":"E-01","from_repo":"decimalx","to_repo":"kernel","admission_status":"AUTHORIZED","authorized":true},{"edge_id":"E-02","from_repo":"domainx","to_repo":"decimalx","admission_status":"AUTHORIZED","authorized":true},{"edge_id":"E-03","from_repo":"binance","to_repo":"domainx","admission_status":"AUTHORIZED","authorized":true}]}"#,
+    )?;
+    for (rel, body) in [
+        ("type/kernel/Cargo.toml", "[package]\nname = \"kernel\"\nversion = \"0.1.0\"\n"),
+        ("type/decimalx/Cargo.toml", "[package]\nname = \"decimalx\"\nversion = \"0.1.0\"\n[dependencies]\nkernel = { path = \"../kernel\" }\n"),
+        ("type/domainx/Cargo.toml", "[package]\nname = \"domainx\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../decimalx\" }\n"),
+        ("market_data/binance.rs/Cargo.toml", "[package]\nname = \"binance\"\nversion = \"0.1.0\"\n[dependencies]\ndomainx = { path = \"../../type/domainx\" }\n"),
+    ] {
+        ws.write_rel(rel, body)?;
+    }
+    let rev_doc = ws.json("impact", &["--files", "type/kernel/src/lib.rs"], 0)?;
+    expect_str(&rev_doc, "status", "PASS")?;
+    if summary_bool(&rev_doc, "fallback_full")? {
+        return Err(format!("已登记 kernel 变更不应全量回退: {rev_doc:?}"));
+    }
+    for repo in ["kernel", "decimalx", "domainx", "binance"] {
+        summary_has(&rev_doc, "affected_subrepos", repo)?;
+    }
+    let has_redisx = summary_field(&rev_doc, "affected_subrepos")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("redisx")));
+    if has_redisx {
+        return Err(format!("反向传递闭包不应误包含无关仓 redisx: {rev_doc:?}"));
+    }
+    expect_tool_error_envelope(
+        &ws.json("impact", &["--files", "a", "--base", "main"], 2)?,
+        Some("impact"),
     )
 }
-
-fn build_matrix(tail_status: &str) -> String {
-    let ac = (1..=20).map(|n| {
-        format!(
-            "{{\"id\":\"AC-{n:03}\",\"status\":\"{}\"}}",
-            if n == 20 { tail_status } else { "PASS" }
-        )
-    });
-    let gates = (0..=9).map(|n| {
-        format!(
-            "{{\"id\":\"GATE-L{n}\",\"status\":\"{}\"}}",
-            if n == 9 { tail_status } else { "PASS" }
-        )
-    });
-    format!(
-        "{{\"schema_version\":1,\"items\":[{}]}}\n",
-        ac.chain(gates).collect::<Vec<_>>().join(",")
-    )
-}
-
-fn build_evidence(result: &str, exit_code: i32, expires_at: &str, freshness: &str) -> String {
-    format!("{{\"schema\":\"ci-check-evidence/v1\",\"check_id\":\"guds-contracts-check\",\"result\":\"{result}\",\"exit_code\":{exit_code},\"started_at\":\"2026-12-08T00:00:00.000Z\",\"finished_at\":\"2026-12-08T00:00:02.000Z\",\"expires_at\":\"{expires_at}\",\"summary\":{{\"guds_freshness_status\":\"{freshness}\",\"valid_until\":\"{expires_at}\"}}}}\n")
-}
-
-const BASE_CONTRACTS: [(&str, &str); 6] = [
-    (
-        "dataset-registry.json",
-        r#"{"schema_version":1,"datasets":[{"dataset_id":"market.binance.spot.kline.1m","stable_id":"market.binance.spot.kline.1m"}]}"#,
-    ),
-    (
-        "alias-registry.json",
-        r#"{"schema_version":1,"conflict_policy":{"error_code":"GUDS.IDENTITY.CONFLICT"},"mappings":[{"mapping_id":"alias.btcusdt","dataset_id":"market.binance.spot.kline.1m","stable_id":"market.binance.spot.kline.1m","alias":"BTCUSDT"}]}"#,
-    ),
-    (
-        "operation-registry.json",
-        r#"{"schema_version":1,"operations":[{"op_id":"op.add","error_code":"GUDS.UNIT.MISMATCH"}]}"#,
-    ),
-    (
-        "lifecycle-lineage-quality-error.json",
-        r#"{"schema_version":1,"error_codes":[{"code":"GUDS.TYPE.INVALID"},{"code":"GUDS.UNIT.MISMATCH"},{"code":"GUDS.DECIMAL.OVERFLOW"},{"code":"GUDS.TIME.PIT_VIOLATION"},{"code":"GUDS.QUALITY.GAP"},{"code":"GUDS.IDENTITY.CONFLICT"},{"code":"GUDS.STORAGE.LOSS"},{"code":"GUDS.SCHEMA.INCOMPATIBLE"},{"code":"GUDS.AUTH.DENIED"},{"code":"GUDS.LINEAGE.MERKLE_INVALID"},{"code":"GUDS.EVIDENCE.STALE"}]}"#,
-    ),
-    (
-        "projection-manifest.json",
-        r#"{"schema_version":1,"projections":[]}"#,
-    ),
-    (
-        "guds-evidence-fixtures-v1.json",
-        r#"{"schema_version":1,"fixtures":[{"fixture_id":"GUDS-EV-001","expected_valid":true,"evidence":{"schema":"ci-check-evidence/v1","check_id":"guds-contracts-check","result":"PASS","exit_code":0,"started_at":"2026-12-10T00:00:00.000Z","finished_at":"2026-12-10T00:00:02.000Z","expires_at":"2099-12-31T23:59:59.000Z","summary":{"guds_freshness_status":"FRESH","valid_until":"2099-12-31T23:59:59.000Z"}}}]}"#,
-    ),
-];

@@ -27,8 +27,12 @@ pub mod registry;
 pub(crate) mod toml_cursor;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Finding, ToolError, ValidationReport};
@@ -106,15 +110,25 @@ pub struct ReleaseCheckOptions {
 }
 
 /// 安全读取 UTF-8 普通文本文件：逐段校验祖先链拒绝任意层级软链，并限制体积不超过 [`MAX_FILE_BYTES`]（16 MiB）。
+///
+/// # Errors
+///
+/// 当路径为空、祖先链或目标为符号链接、非普通文件、在校验与打开间发生替换（TOCTOU）、
+/// 体积超过 [`MAX_FILE_BYTES`]、读取失败或内容非合法 UTF-8 时返回 [`ToolError::Io`]。
 pub fn read_utf8_no_symlink(path: &Path) -> Result<String, ToolError> {
     let abs_path = to_absolute_path(path)?;
     let meta = verify_no_symlink_chain(&abs_path, path)?;
     validate_regular_file_meta(&meta, path)?;
-    read_bounded_utf8(&abs_path, path)
+    read_bounded_utf8(&abs_path, path, &meta)
 }
 
 /// 在受控基目录 `base` 内安全读取相对路径 `rel` 指向的 UTF-8 普通文本文件：
 /// 拒绝绝对路径、`..`、`.`、空段、反斜杠、NUL 与任意软链，校验规范路径严格位于 `base` 内且不超过 16 MiB。
+///
+/// # Errors
+///
+/// 当 `rel` 非法（空串、绝对路径、含 `..`/`.`/空段/反斜杠/NUL）、基目录不是普通目录、
+/// 路径命中软链或发生目录逃逸、目标非普通文件、体积超限、打开时发生替换或内容非 UTF-8 时返回 [`ToolError::Io`]。
 pub fn read_contained_utf8_no_symlink(base: &Path, rel: &str) -> Result<String, ToolError> {
     let segments = validate_contained_rel_path(base, rel)?;
     let abs_base = to_absolute_path(base)?;
@@ -147,10 +161,14 @@ pub fn read_contained_utf8_no_symlink(base: &Path, rel: &str) -> Result<String, 
             ),
         ));
     }
-    read_bounded_utf8(&cur, &cur)
+    read_bounded_utf8(&cur, &cur, &leaf_meta)
 }
 
 /// 安全读取并严格按 RFC 8259 解析 JSON 文件（防软链、防重复键与超深度）。
+///
+/// # Errors
+///
+/// 当文件安全读取失败时返回 [`ToolError::Io`]；当 JSON 语法非法、存在重复键或超过嵌套上限时返回 [`ToolError::Parse`]。
 pub fn read_json_file(path: &Path) -> Result<JsonValue, ToolError> {
     let raw = read_utf8_no_symlink(path)?;
     json::parse_json(&raw).map_err(|detail| ToolError::Parse {
@@ -160,6 +178,10 @@ pub fn read_json_file(path: &Path) -> Result<JsonValue, ToolError> {
 }
 
 /// 执行 GUDS 全量或选定子项治理校验，并汇总确定性排序去重后的发现项与摘要报告。
+///
+/// # Errors
+///
+/// 当工作区根目录不存在或含软链、校验项名称非法、时间戳格式非法、受检文件命中符号链接/读取失败或 JSON/锁文件解析失败时返回 [`ToolError`]。
 pub fn run_validate(opts: &ValidateOptions) -> Result<ValidationReport, ToolError> {
     ensure_root_dir(&opts.root)?;
     let selected = resolve_selected_checks(&opts.checks)?;
@@ -246,6 +268,11 @@ pub fn run_validate(opts: &ValidateOptions) -> Result<ValidationReport, ToolErro
 }
 
 /// 执行变更影响分析并返回结构化 `ValidationReport`。
+///
+/// # Errors
+///
+/// 当工作区根目录无效、`explicit_files` 与 `base_ref`/`head_ref` 冲突、Git 引用非法、
+/// `crates.lock.json` 含越界路径、受检文件命中软链或解析失败、或 `git` 子进程执行失败时返回 [`ToolError`]。
 pub fn run_impact(opts: &ImpactOptions) -> Result<ValidationReport, ToolError> {
     ensure_root_dir(&opts.root)?;
     let (mut findings, summary) = impact::analyze_impact(
@@ -262,6 +289,10 @@ pub fn run_impact(opts: &ImpactOptions) -> Result<ValidationReport, ToolError> {
 /// 执行 GUDS 发布就绪门禁检查并返回结构化 `ValidationReport`。
 /// 无论 `opts.advisory` 是否为真，均忠实输出 `status`（`"READY"` / `"NOT_READY"`）并完整保留 `findings`；
 /// 当 `opts.advisory == true` 时在 `summary.advisory` 写入 `true`，使 `ValidationReport::exit_code()` 返回 `0`。
+///
+/// # Errors
+///
+/// 当工作区根目录无效，或 `acceptance-matrix.json` 缺失、命中符号链接、读取失败或 JSON 非法时返回 [`ToolError`]。
 pub fn run_release_check(opts: &ReleaseCheckOptions) -> Result<ValidationReport, ToolError> {
     ensure_root_dir(&opts.root)?;
     let contracts_dir = resolve_optional_from_root(
@@ -436,11 +467,33 @@ fn validate_regular_file_meta(meta: &fs::Metadata, display_path: &Path) -> Resul
     Ok(())
 }
 
-fn read_bounded_utf8(target: &Path, display_path: &Path) -> Result<String, ToolError> {
-    let file = File::open(target).map_err(|e| io_err(display_path, e.to_string()))?;
+fn read_bounded_utf8(
+    target: &Path,
+    display_path: &Path,
+    lstat_meta: &fs::Metadata,
+) -> Result<String, ToolError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        // Linux O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800)，阻断打开窗口软链替换与 FIFO 阻塞。
+        opts.custom_flags(0x20000 | 0x800);
+    }
+    let file = opts
+        .open(target)
+        .map_err(|e| io_err(display_path, e.to_string()))?;
     let handle_meta = file
         .metadata()
         .map_err(|e| io_err(display_path, e.to_string()))?;
+    #[cfg(unix)]
+    if (lstat_meta.dev(), lstat_meta.ino()) != (handle_meta.dev(), handle_meta.ino()) {
+        return Err(io_err(
+            display_path,
+            "安全策略拒绝读取：文件在校验与打开之间发生替换（dev/ino 不一致）",
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = lstat_meta;
     validate_regular_file_meta(&handle_meta, display_path)?;
     let mut buf = Vec::new();
     file.take(MAX_FILE_BYTES.saturating_add(1))
@@ -589,11 +642,9 @@ mod tests {
     }
 
     fn expect_io_err<T>(res: &Result<T, ToolError>, msg: &str) -> Result<(), String> {
-        if matches!(res, Err(ToolError::Io { .. })) {
-            Ok(())
-        } else {
-            Err(msg.to_string())
-        }
+        matches!(res, Err(ToolError::Io { .. }))
+            .then_some(())
+            .ok_or_else(|| msg.to_string())
     }
 
     fn make_temp_dir(tag: &str) -> Result<PathBuf, String> {
@@ -714,11 +765,15 @@ mod tests {
         let build = |tail: &str| {
             let ac = (1..=20).map(|n| {
                 let st = if n == 20 { tail } else { "PASS" };
-                format!("{{\"id\":\"AC-{n:03}\",\"status\":\"{st}\"}}")
+                format!("{{\"id\":\"AC-{n:03}\",\"status\":\"{st}\",\"evidence_refs\":[\"ev:ok\"],\"approval_ref\":\"DDR-057\"}}")
             });
-            let gates = (0..=9).map(|n| format!("{{\"id\":\"GATE-L{n}\",\"status\":\"PASS\"}}"));
-            let rows: Vec<String> = ac.chain(gates).collect();
-            format!("{{\"schema_version\":1,\"items\":[{}]}}", rows.join(","))
+            let gates = (0..=9).map(|n| {
+                format!("{{\"id\":\"GATE-L{n}\",\"status\":\"PASS\",\"evidence_refs\":[\"ev:ok\"],\"approval_ref\":\"DDR-057\"}}")
+            });
+            format!(
+                "{{\"schema_version\":1,\"items\":[{}]}}",
+                ac.chain(gates).collect::<Vec<_>>().join(",")
+            )
         };
         let run = |advisory: bool| {
             run_release_check(&ReleaseCheckOptions {
