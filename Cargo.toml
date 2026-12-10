@@ -1,0 +1,11 @@
+[package]
+name = "guds-validator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.71"
+license = "MIT OR Apache-2.0"
+description = "GUDS v1.0.0 独立离线 Rust 治理校验器与影响分析 CLI"
+readme = "README.md"
+publish = false
+
+[dependencies]
