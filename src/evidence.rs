@@ -1,28 +1,24 @@
 //! GUDS 证据回执校验与新鲜度门禁引擎。
 //!
-//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::probe_optional_path` 与 `crate::read_json_file`，校验 `ci-check-evidence/v1` 证据回执文件或契约证据预检夹具。
-//! [OUTPUT]: 导出 `check_evidence`，执行缺证必拒、必填字段、五态枚举、实盘准入、`STALE` 映射与 RFC 3339 过期窗口校验。
+//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::time_parse`、`crate::probe_optional_path` 与 `crate::read_json_file`，校验 `ci-check-evidence/v1` 证据回执文件或契约证据预检夹具。
+//! [OUTPUT]: 导出 `check_evidence` 与 `check_evidence_with_digest`，执行缺证必拒、必填字段、五态枚举、实盘准入、`STALE` 映射与 RFC 3339 过期窗口校验。
 //! [POS]: `guds-validator` 的证据完备性与新鲜度校验核心引擎。
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Finding, ToolError};
 use crate::json::JsonValue;
+use crate::time_parse::{current_utc_ns, parse_now_arg, parse_rfc3339_ns, rfc3339_instants_equal};
 
 /// `ci-check-evidence/v1` 允许的顶层五态枚举。
 const ALLOWED_RESULTS: &[&str] = &["PASS", "FAIL", "BLOCKED", "INCONCLUSIVE", "NOT_APPLICABLE"];
-
-/// 契约目录中默认的证据预检夹具文件名。
 const EVIDENCE_FIXTURES_FILE: &str = "guds-evidence-fixtures-v1.json";
-
-/// 契约目录中的投影清单文件名（用于校验 `summary.contract_digest`）。
 const PROJECTION_MANIFEST_FILE: &str = "projection-manifest.json";
-
-/// 每秒对应的纳秒数。
-const NANOS_PER_SEC: i128 = 1_000_000_000;
+const CODE_INVALID: &str = "GUDS.EVIDENCE.INVALID";
+const CODE_MISSING: &str = "GUDS.EVIDENCE.MISSING";
+const CODE_STALE: &str = "GUDS.EVIDENCE.STALE";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiptMode {
@@ -38,9 +34,6 @@ struct ReceiptCtx<'a> {
     now_ns: Option<i128>,
     expected_contract_digest: Option<&'a str>,
 }
-
-const CODE_INVALID: &str = "GUDS.EVIDENCE.INVALID";
-const CODE_STALE: &str = "GUDS.EVIDENCE.STALE";
 
 impl ReceiptCtx<'_> {
     fn push(self, findings: &mut Vec<Finding>, code: &str, field: &str, msg: impl Into<String>) {
@@ -109,23 +102,16 @@ pub fn check_evidence_with_digest(
         Some(raw) => Some(parse_now_arg(raw)?),
         None => None,
     };
-
     let mut findings = Vec::new();
-    let mut summary = BTreeMap::new();
-    summary.insert("require_evidence".into(), JsonValue::Bool(require_evidence));
+    let mut summary =
+        BTreeMap::from([("require_evidence".into(), JsonValue::Bool(require_evidence))]);
 
     if let Some(ev_path) = evidence_file {
         summary.insert("mode".into(), JsonValue::Str("evidence_file".into()));
         let file_rel = rel_display(root, ev_path);
         if !crate::probe_optional_path(ev_path)? {
-            findings.push(Finding::new(
-                "GUDS.EVIDENCE.MISSING",
-                &file_rel,
-                "$.evidence_file",
-                format!("指定的证据文件不存在：{file_rel}"),
-            ));
-            insert_count(&mut summary, "finding_count", findings.len());
-            return Ok((findings, JsonValue::Object(summary)));
+            let msg = format!("指定的证据文件不存在：{file_rel}");
+            return Ok(finish_missing(summary, &file_rel, "$.evidence_file", msg));
         }
         let now_ns = match explicit_now_ns {
             Some(ns) => ns,
@@ -153,35 +139,38 @@ pub fn check_evidence_with_digest(
 
     if require_evidence {
         summary.insert("mode".into(), JsonValue::Str("missing_required".into()));
-        findings.push(Finding::new(
-            "GUDS.EVIDENCE.MISSING",
-            "evidence",
-            "$.evidence_file",
-            "已要求强校验验证证据（--require-evidence），但未提供 --evidence-file",
-        ));
-        insert_count(&mut summary, "finding_count", findings.len());
-        return Ok((findings, JsonValue::Object(summary)));
+        let msg = "已要求强校验验证证据（--require-evidence），但未提供 --evidence-file";
+        return Ok(finish_missing(summary, "evidence", "$.evidence_file", msg));
     }
 
     summary.insert("mode".into(), JsonValue::Str("fixtures".into()));
     let fixtures_path = contracts_dir.join(EVIDENCE_FIXTURES_FILE);
     let fixtures_rel = rel_display(root, &fixtures_path);
     if !crate::probe_optional_path(&fixtures_path)? {
-        findings.push(Finding::new(
-            "GUDS.EVIDENCE.MISSING",
+        let msg = format!("缺失契约证据预检夹具文件：{EVIDENCE_FIXTURES_FILE}");
+        return Ok(finish_missing(
+            summary,
             &fixtures_rel,
             EVIDENCE_FIXTURES_FILE,
-            format!("缺失契约证据预检夹具文件：{EVIDENCE_FIXTURES_FILE}"),
+            msg,
         ));
-        insert_count(&mut summary, "finding_count", findings.len());
-        return Ok((findings, JsonValue::Object(summary)));
     }
-
     let doc = crate::read_json_file(&fixtures_path)?;
     let checked = validate_evidence_fixtures(&doc, &fixtures_rel, &mut findings);
     insert_count(&mut summary, "checked_fixtures", checked);
     insert_count(&mut summary, "finding_count", findings.len());
     Ok((findings, JsonValue::Object(summary)))
+}
+
+fn finish_missing(
+    mut summary: BTreeMap<String, JsonValue>,
+    file: &str,
+    path: &str,
+    msg: impl Into<String>,
+) -> (Vec<Finding>, JsonValue) {
+    let findings = vec![Finding::new(CODE_MISSING, file, path, msg)];
+    insert_count(&mut summary, "finding_count", findings.len());
+    (findings, JsonValue::Object(summary))
 }
 
 fn load_manifest_contract_digest(contracts_dir: &Path) -> Result<Option<String>, ToolError> {
@@ -212,10 +201,10 @@ fn validate_evidence_receipt(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mu
 fn validate_core_fields(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec<Finding>) {
     match doc.get("schema").and_then(JsonValue::as_str) {
         Some("ci-check-evidence/v1") => {}
-        Some(other) => ctx.invalid(
+        Some(o) => ctx.invalid(
             findings,
             "schema",
-            format!("证据回执 schema 非法：{other}，期望 ci-check-evidence/v1"),
+            format!("证据回执 schema 非法：{o}，期望 ci-check-evidence/v1"),
         ),
         None => ctx.invalid(findings, "schema", "证据回执缺失必填字符串字段 schema"),
     }
@@ -234,25 +223,20 @@ fn validate_core_fields(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec
             if raw.as_str().is_some_and(is_valid_commit_hex) {
                 valid_sha_count += 1;
             } else {
-                ctx.invalid(
-                    findings,
-                    field,
-                    format!("证据回执字段 {field} 必须为非全零 40 或 64 位小写十六进制 SHA"),
-                );
+                let msg = format!("证据回执字段 {field} 必须为非全零 40 或 64 位小写十六进制 SHA");
+                ctx.invalid(findings, field, msg);
             }
         }
     }
     if ctx.mode == ReceiptMode::EnforceGate && valid_sha_count == 0 {
-        ctx.invalid(
-            findings,
-            "",
-            "实盘证据回执必须提供至少一个合法非全零 40/64 位小写十六进制 SHA（commit_sha / head_sha / candidate_sha）",
-        );
+        let msg = "实盘证据回执必须提供至少一个合法非全零 40/64 位小写十六进制 SHA（commit_sha / head_sha / candidate_sha）";
+        ctx.invalid(findings, "", msg);
     }
-    if let Some(sv) = doc.get("summary") {
-        if !matches!(sv, JsonValue::Null | JsonValue::Object(_)) {
-            ctx.invalid(findings, "summary", "证据回执字段 summary 必须为 JSON 对象");
-        }
+    if doc
+        .get("summary")
+        .is_some_and(|sv| !matches!(sv, JsonValue::Null | JsonValue::Object(_)))
+    {
+        ctx.invalid(findings, "summary", "证据回执字段 summary 必须为 JSON 对象");
     }
 }
 
@@ -281,8 +265,7 @@ fn validate_time_bounds(
             parsed
         })
     };
-    let started_ns = parse_field("started_at");
-    let finished_ns = parse_field("finished_at");
+    let (started_ns, finished_ns) = (parse_field("started_at"), parse_field("finished_at"));
     if let (Some(st), Some(fin)) = (started_ns, finished_ns) {
         if fin < st {
             ctx.invalid(
@@ -308,7 +291,6 @@ fn validate_result_and_exit<'a>(
             "证据回执缺失必填非负整数字段 exit_code",
         );
     }
-
     let result_str = doc
         .get("result")
         .and_then(JsonValue::as_str)
@@ -320,33 +302,19 @@ fn validate_result_and_exit<'a>(
                 ReceiptMode::FixtureSchema => "GUDS.SCHEMA.INCOMPATIBLE",
                 ReceiptMode::EnforceGate => CODE_INVALID,
             };
-            ctx.push(
-                findings,
-                code,
-                "result",
-                format!("证据顶层 result 值非法：{res:?}，仅允许精确五态 PASS/FAIL/BLOCKED/INCONCLUSIVE/NOT_APPLICABLE"),
-            );
+            let msg = format!("证据顶层 result 值非法：{res:?}，仅允许精确五态 PASS/FAIL/BLOCKED/INCONCLUSIVE/NOT_APPLICABLE");
+            ctx.push(findings, code, "result", msg);
         }
         None => ctx.invalid(findings, "result", "证据回执缺失必填字段 result"),
     }
-
     if result_str == Some("PASS") && exit_code != Some(0) {
-        ctx.invalid(
-            findings,
-            "exit_code",
-            format!("证据声明 result 为 PASS，但 exit_code 不是 0（实际：{exit_code:?}）"),
-        );
+        let msg = format!("证据声明 result 为 PASS，但 exit_code 不是 0（实际：{exit_code:?}）");
+        ctx.invalid(findings, "exit_code", msg);
     }
-
     if ctx.mode == ReceiptMode::EnforceGate {
         if let Some(res @ ("NOT_APPLICABLE" | "FAIL" | "BLOCKED" | "INCONCLUSIVE")) = result_str {
-            ctx.invalid(
-                findings,
-                "result",
-                format!(
-                    "实盘门禁仅允许 result=PASS 且 exit_code=0 放行，拒绝裁定：{res}（exit_code={exit_code:?}）"
-                ),
-            );
+            let msg = format!("实盘门禁仅允许 result=PASS 且 exit_code=0 放行，拒绝裁定：{res}（exit_code={exit_code:?}）");
+            ctx.invalid(findings, "result", msg);
         }
     }
     (result_str, exit_code)
@@ -372,32 +340,26 @@ fn validate_freshness_and_expiry(
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty());
 
-    if let Some(val) = raw_freshness.filter(|v| !matches!(v, JsonValue::Null)) {
-        if !matches!(val.as_str(), Some("FRESH" | "STALE")) {
-            ctx.invalid(
-                findings,
-                "summary.guds_freshness_status",
-                "证据 summary.guds_freshness_status 仅允许精确值 FRESH 或 STALE",
-            );
-        }
+    if raw_freshness
+        .filter(|v| !matches!(v, JsonValue::Null))
+        .is_some_and(|v| !matches!(v.as_str(), Some("FRESH" | "STALE")))
+    {
+        let msg = "证据 summary.guds_freshness_status 仅允许精确值 FRESH 或 STALE";
+        ctx.invalid(findings, "summary.guds_freshness_status", msg);
     }
-
     if let Some(raw_cd) = summary_obj
         .and_then(|m| m.get("contract_digest"))
         .filter(|v| !matches!(v, JsonValue::Null))
     {
         match raw_cd.as_str().filter(|s| !s.is_empty()) {
-            Some(actual_digest) => {
-                if let Some(expected_digest) = ctx.expected_contract_digest {
-                    if actual_digest != expected_digest {
-                        ctx.stale(
-                            findings,
-                            "summary.contract_digest",
-                            format!(
-                                "证据 summary.contract_digest（{actual_digest}）与工作区 projection-manifest.json 摘要（{expected_digest}）不一致"
-                            ),
-                        );
-                    }
+            Some(actual) => {
+                if ctx
+                    .expected_contract_digest
+                    .is_some_and(|exp| actual != exp)
+                {
+                    let exp = ctx.expected_contract_digest.unwrap_or("");
+                    let msg = format!("证据 summary.contract_digest（{actual}）与工作区 projection-manifest.json 摘要（{exp}）不一致");
+                    ctx.stale(findings, "summary.contract_digest", msg);
                 }
             }
             None => ctx.invalid(
@@ -407,23 +369,12 @@ fn validate_freshness_and_expiry(
             ),
         }
     }
-
     if freshness == Some("STALE") {
         if result_str != Some("FAIL") || exit_code != Some(1) {
-            ctx.invalid(
-                findings,
-                "summary.guds_freshness_status",
-                "summary.guds_freshness_status 为 STALE 时，顶层 result 必须为 FAIL 且 exit_code 必须为 1",
-            );
+            let msg = "summary.guds_freshness_status 为 STALE 时，顶层 result 必须为 FAIL 且 exit_code 必须为 1";
+            ctx.invalid(findings, "summary.guds_freshness_status", msg);
         }
-        let synced = match (expires_at, summary_vu) {
-            (Some(exp), Some(vu)) => match (parse_rfc3339_ns(exp), parse_rfc3339_ns(vu)) {
-                (Some(a), Some(b)) => a == b,
-                _ => exp == vu,
-            },
-            _ => false,
-        };
-        if !synced {
+        if !matches!((expires_at, summary_vu), (Some(e), Some(v)) if rfc3339_instants_equal(e, v)) {
             ctx.stale(
                 findings,
                 "expires_at",
@@ -438,7 +389,6 @@ fn validate_freshness_and_expiry(
             );
         }
     }
-
     validate_expiry_timestamps(doc, summary_obj, ctx, finished_ns, findings);
 }
 
@@ -457,8 +407,7 @@ fn validate_expiry_timestamps(
             summary_obj.and_then(|m| m.get("valid_until")),
         ),
     ];
-    let mut present = 0usize;
-    let mut parsed_expiries: Vec<(&str, i128)> = Vec::new();
+    let (mut present, mut parsed_expiries) = (0usize, Vec::new());
     for (field, maybe_val) in expiry_fields {
         let Some(val) = maybe_val.filter(|v| !matches!(v, JsonValue::Null)) else {
             continue;
@@ -472,49 +421,43 @@ fn validate_expiry_timestamps(
             );
             continue;
         };
-        match parse_rfc3339_ns(raw_ts) {
-            Some(ts_ns) => {
-                parsed_expiries.push((field, ts_ns));
-                if finished_ns.is_some_and(|fin| ts_ns <= fin) {
-                    ctx.invalid(
-                        findings,
-                        field,
-                        format!("证据过期时间字段 {field}（{raw_ts}）必须严格晚于 finished_at"),
-                    );
-                }
-                if ctx.now_ns.is_some_and(|now| now >= ts_ns) {
-                    ctx.stale(
-                        findings,
-                        field,
-                        format!("证据已过期：当前参考时间已达到或超过 {field}（{raw_ts}）"),
-                    );
-                }
+        if let Some(ts_ns) = parse_rfc3339_ns(raw_ts) {
+            parsed_expiries.push((field, ts_ns));
+            if finished_ns.is_some_and(|fin| ts_ns <= fin) {
+                ctx.invalid(
+                    findings,
+                    field,
+                    format!("证据过期时间字段 {field}（{raw_ts}）必须严格晚于 finished_at"),
+                );
             }
-            None => ctx.invalid(
+            if ctx.now_ns.is_some_and(|now| now >= ts_ns) {
+                ctx.stale(
+                    findings,
+                    field,
+                    format!("证据已过期：当前参考时间已达到或超过 {field}（{raw_ts}）"),
+                );
+            }
+        } else {
+            ctx.invalid(
                 findings,
                 field,
                 format!("证据过期时间字段 {field} 不是合法 RFC 3339 时间戳：{raw_ts}"),
-            ),
+            );
         }
     }
     if let Some(&(first_field, first_ns)) = parsed_expiries.first() {
         for &(field, ts_ns) in &parsed_expiries[1..] {
             if ts_ns != first_ns {
-                ctx.invalid(
-                    findings,
-                    field,
-                    format!("证据多个过期时间字段不一致：{field} 与 {first_field} 时刻不相等"),
-                );
+                let msg =
+                    format!("证据多个过期时间字段不一致：{field} 与 {first_field} 时刻不相等");
+                ctx.invalid(findings, field, msg);
             }
         }
     }
     if ctx.mode == ReceiptMode::EnforceGate && present == 0 {
-        ctx.push(
-            findings,
-            "GUDS.EVIDENCE.MISSING_EXPIRY",
-            "expires_at",
-            "实盘证据缺失必需的过期时间字段（expires_at / valid_until / summary.valid_until）",
-        );
+        let msg =
+            "实盘证据缺失必需的过期时间字段（expires_at / valid_until / summary.valid_until）";
+        ctx.push(findings, "GUDS.EVIDENCE.MISSING_EXPIRY", "expires_at", msg);
     }
 }
 
@@ -553,11 +496,8 @@ fn validate_evidence_fixtures(
     let mut checked = 0;
     for (idx, item) in fixtures.iter().enumerate() {
         let Some(evidence) = item.get("evidence") else {
-            push_err(
-                findings,
-                format!("$.fixtures[{idx}].evidence"),
-                format!("证据预检夹具条目 [{idx}] 缺失 evidence 对象"),
-            );
+            let msg = format!("证据预检夹具条目 [{idx}] 缺失 evidence 对象");
+            push_err(findings, format!("$.fixtures[{idx}].evidence"), msg);
             continue;
         };
         checked += 1;
@@ -580,146 +520,16 @@ fn validate_evidence_fixtures(
         if expected_valid {
             findings.extend(sub);
         } else if sub.is_empty() {
-            push_err(
-                findings,
-                prefix,
-                format!("反例证据夹具 {fid} 预期被拒绝，但未触发任何违规发现"),
-            );
+            let msg = format!("反例证据夹具 {fid} 预期被拒绝，但未触发任何违规发现");
+            push_err(findings, prefix, msg);
         } else if let Some(req_code) = expected_code {
             if !sub.iter().any(|f| f.code == req_code) {
-                push_err(
-                    findings,
-                    prefix,
-                    format!("反例证据夹具 {fid} 期望命中错误码 {req_code}，但实际未命中"),
-                );
+                let msg = format!("反例证据夹具 {fid} 期望命中错误码 {req_code}，但实际未命中");
+                push_err(findings, prefix, msg);
             }
         }
     }
     checked
-}
-
-fn parse_now_arg(raw: &str) -> Result<i128, ToolError> {
-    parse_rfc3339_ns(raw.trim()).ok_or_else(|| {
-        ToolError::InvalidArg(format!(
-            "--now 必须为合法 RFC 3339 时间戳（含 Z 或 ±HH:MM 偏移），收到：{raw}"
-        ))
-    })
-}
-
-fn current_utc_ns() -> Result<i128, ToolError> {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| ToolError::InvalidArg(format!("系统时钟早于 UNIX 纪元：{err}")))?;
-    Ok(i128::from(dur.as_secs()) * NANOS_PER_SEC + i128::from(dur.subsec_nanos()))
-}
-
-/// 严格解析 RFC 3339 时间戳为统一 UTC 纪元纳秒，支持 `Z`/`z` 与 `+HH:MM`/`-HH:MM` 偏移及闰年校验。
-fn parse_rfc3339_ns(ts: &str) -> Option<i128> {
-    let b = ts.as_bytes();
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !matches!(b[10], b'T' | b't')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let (year, month, day) = (
-        parse_u32_digits(&b[0..4])?,
-        parse_u32_digits(&b[5..7])?,
-        parse_u32_digits(&b[8..10])?,
-    );
-    let (hour, minute, second) = (
-        parse_u32_digits(&b[11..13])?,
-        parse_u32_digits(&b[14..16])?,
-        parse_u32_digits(&b[17..19])?,
-    );
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    let (mut pos, mut nanos) = (19usize, 0i128);
-    if b.get(pos) == Some(&b'.') {
-        pos += 1;
-        let frac_start = pos;
-        let mut scale = 100_000_000i128;
-        while let Some(&ch) = b.get(pos) {
-            if !ch.is_ascii_digit() {
-                break;
-            }
-            if scale > 0 {
-                nanos += i128::from(ch - b'0') * scale;
-                scale /= 10;
-            }
-            pos += 1;
-        }
-        if pos == frac_start {
-            return None;
-        }
-    }
-    let offset_secs = match b.get(pos..)? {
-        [b'Z' | b'z'] => 0i128,
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
-            let (tz_h, tz_m) = (
-                parse_u32_digits(&[*h1, *h2])?,
-                parse_u32_digits(&[*m1, *m2])?,
-            );
-            if tz_h > 23 || tz_m > 59 {
-                return None;
-            }
-            let total = i128::from(tz_h) * 3600 + i128::from(tz_m) * 60;
-            if *sign == b'+' {
-                total
-            } else {
-                -total
-            }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
-    let local_secs = i128::from(days) * 86_400
-        + i128::from(hour) * 3600
-        + i128::from(minute) * 60
-        + i128::from(second);
-    Some((local_secs - offset_secs) * NANOS_PER_SEC + nanos)
-}
-
-fn parse_u32_digits(slice: &[u8]) -> Option<u32> {
-    let mut acc = 0u32;
-    for &b in slice {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc * 10 + u32::from(b - b'0');
-    }
-    (!slice.is_empty()).then_some(acc)
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-/// Howard Hinnant 公历转 UNIX 纪元天数纯整数算法（零浮点、零 `as` 转换）。
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719_468
 }
 
 fn non_empty_str(val: Option<&JsonValue>) -> Option<&str> {
@@ -748,26 +558,10 @@ mod tests {
     use super::*;
     use crate::json::parse_json;
 
-    #[test]
-    fn parse_rfc3339_handles_offsets_millis_and_leap_years() {
-        assert_eq!(
-            parse_rfc3339_ns("2026-12-10T00:00:00Z"),
-            parse_rfc3339_ns("2026-12-10T00:00:00.000Z"),
-            "同 UTC 时刻应相等"
-        );
-        assert_eq!(
-            parse_rfc3339_ns("2026-12-10T01:00:00+08:00"),
-            parse_rfc3339_ns("2026-12-09T17:00:00Z"),
-            "+08:00 偏移换算异常"
-        );
-        assert!(
-            parse_rfc3339_ns("2026-02-29T00:00:00Z").is_none(),
-            "非闰年 2 月 29 日须拒绝"
-        );
-        assert!(
-            parse_rfc3339_ns("2024-02-29T00:00:00Z").is_some(),
-            "闰年 2 月 29 日应合法"
-        );
+    const SHA: &str = "a58c4fc8822bda4ff888966b66c24df6ba9f1409";
+
+    fn mk(extra: &str) -> String {
+        format!(r#"{{"schema":"ci-check-evidence/v1","check_id":"c1",{extra}}}"#)
     }
 
     fn eval_gate(raw: &str, expected_digest: Option<&str>) -> Vec<Finding> {
@@ -789,92 +583,88 @@ mod tests {
 
     #[test]
     fn enforce_gate_validates_sha_expiry_digest_and_exact_enums() {
-        const SHA: &str = "a58c4fc8822bda4ff888966b66c24df6ba9f1409";
         let ok = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z","contract_digest":"abc123"}}}}"#
-            ),
+            &mk(&format!(
+                r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z","contract_digest":"abc123"}}"#
+            )),
             Some("abc123"),
         );
         assert!(ok.is_empty(), "合法实盘证据应通过，实际={ok:?}");
+
         let stale = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":"FAIL","exit_code":1,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"STALE","valid_until":"2099-01-01T00:00:00Z"}}}}"#
-            ),
+            &mk(&format!(
+                r#""commit_sha":"{SHA}","result":"FAIL","exit_code":1,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"STALE","valid_until":"2099-01-01T00:00:00Z"}}"#
+            )),
             None,
         );
         assert!(
-            stale.iter().any(|f| f.code == "GUDS.EVIDENCE.STALE")
-                && stale.iter().any(|f| f.code == "GUDS.EVIDENCE.INVALID"),
+            stale.iter().any(|f| f.code == CODE_STALE)
+                && stale.iter().any(|f| f.code == CODE_INVALID),
             "STALE/FAIL 须同时命中 STALE 与 INVALID"
         );
-        let no_exp = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","summary":{{"guds_freshness_status":"FRESH"}}}}"#
+
+        for (body, digest, code, reason) in [
+            (
+                format!(
+                    r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","summary":{{"guds_freshness_status":"FRESH"}}"#
+                ),
+                None,
+                "GUDS.EVIDENCE.MISSING_EXPIRY",
+                "缺过期时间须报 MISSING_EXPIRY",
             ),
-            None,
-        );
-        assert!(
-            no_exp
-                .iter()
-                .any(|f| f.code == "GUDS.EVIDENCE.MISSING_EXPIRY"),
-            "缺过期时间须报 MISSING_EXPIRY"
-        );
-        let no_sha = eval_gate(
-            r#"{"schema":"ci-check-evidence/v1","check_id":"c1","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z"}}"#,
-            None,
-        );
-        assert!(
-            no_sha.iter().any(|f| f.code == "GUDS.EVIDENCE.INVALID"),
-            "缺失 SHA 须报 INVALID"
-        );
-        let mm = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","valid_until":"2099-01-02T00:00:00Z","summary":{{"guds_freshness_status":"FRESH"}}}}"#
+            (
+                String::from(
+                    r#""result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z"}"#,
+                ),
+                None,
+                CODE_INVALID,
+                "缺失 SHA 须报 INVALID",
             ),
-            None,
-        );
-        assert!(
-            mm.iter().any(|f| f.code == "GUDS.EVIDENCE.INVALID"),
-            "多过期时间不等须报 INVALID"
-        );
-        let le_fin = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2099-01-01T00:00:00Z","finished_at":"2099-01-01T00:00:02Z","expires_at":"2099-01-01T00:00:02Z","summary":{{"guds_freshness_status":"FRESH"}}}}"#
+            (
+                format!(
+                    r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","valid_until":"2099-01-02T00:00:00Z","summary":{{"guds_freshness_status":"FRESH"}}"#
+                ),
+                None,
+                CODE_INVALID,
+                "多过期时间不等须报 INVALID",
             ),
-            None,
-        );
-        assert!(
-            le_fin.iter().any(|f| f.code == "GUDS.EVIDENCE.INVALID"),
-            "过期时间不大于 finished_at 须报 INVALID"
-        );
-        let drift = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","contract_digest":"old"}}}}"#
+            (
+                format!(
+                    r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2099-01-01T00:00:00Z","finished_at":"2099-01-01T00:00:02Z","expires_at":"2099-01-01T00:00:02Z","summary":{{"guds_freshness_status":"FRESH"}}"#
+                ),
+                None,
+                CODE_INVALID,
+                "过期时间不大于 finished_at 须报 INVALID",
             ),
-            Some("new"),
-        );
-        assert!(
-            drift.iter().any(|f| f.code == "GUDS.EVIDENCE.STALE"),
-            "contract_digest 失配须报 STALE"
-        );
+            (
+                format!(
+                    r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","contract_digest":"old"}}"#
+                ),
+                Some("new"),
+                CODE_STALE,
+                "contract_digest 失配须报 STALE",
+            ),
+        ] {
+            let findings = eval_gate(&mk(&body), digest);
+            assert!(findings.iter().any(|f| f.code == code), "{reason}");
+        }
+
         let padded = eval_gate(
-            &format!(
-                r#"{{"schema":"ci-check-evidence/v1","check_id":"c1","commit_sha":"{SHA}","result":" PASS ","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":" FRESH "}}}}"#
-            ),
+            &mk(&format!(
+                r#""commit_sha":"{SHA}","result":" PASS ","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":" FRESH "}}"#
+            )),
             None,
         );
         assert!(
             padded
                 .iter()
-                .any(|f| f.path == "$.result" && f.code == "GUDS.EVIDENCE.INVALID"),
+                .any(|f| f.path == "$.result" && f.code == CODE_INVALID),
             "含空白 result 须拒止"
         );
         assert!(
             padded
                 .iter()
-                .any(|f| f.path == "$.summary.guds_freshness_status"
-                    && f.code == "GUDS.EVIDENCE.INVALID"),
+                .any(|f| f.path == "$.summary.guds_freshness_status" && f.code == CODE_INVALID),
             "含空白 freshness 须拒止"
         );
         assert!(
