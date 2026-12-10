@@ -337,6 +337,7 @@ chmod 0755 -- "$WORK_RAW_BIN_PATH"
   sha256_emit "$TARBALL_NAME" "$RAW_BIN_NAME" > SHA256SUMS
   sha256_check SHA256SUMS
 )
+chmod 0644 -- "$WORK_TARBALL_PATH" "${WORK_OUT_DIR}/SHA256SUMS"
 
 # 5) 临时目录解包冒烟校验（验证解包二进制哈希一致 + --version 精确匹配 + --help）
 "$TAR_CMD" -xzf "$WORK_TARBALL_PATH" -C "$SMOKE_DIR"
@@ -396,9 +397,16 @@ validate_out_dir_chain() {
 }
 
 validate_out_dir_chain "$OUT_DIR_NORM"
+out_dir_existed=0
+if [ -e "$OUT_DIR_NORM" ]; then
+  out_dir_existed=1
+fi
 mkdir -p -- "$OUT_DIR_NORM"
 [ ! -L "$OUT_DIR_NORM" ] || die "输出目录不允许为符号链接: $OUT_DIR_NORM"
 [ -d "$OUT_DIR_NORM" ] || die "输出目录不是真实目录: $OUT_DIR_NORM"
+if [ "$out_dir_existed" -eq 0 ]; then
+  chmod 0755 -- "$OUT_DIR_NORM"
+fi
 
 OUT_DIR_ABS="$(cd -- "$OUT_DIR_NORM" && pwd -P)"
 [ ! -L "$OUT_DIR_ABS" ] || die "输出目录规范路径不允许为符号链接: $OUT_DIR_ABS"

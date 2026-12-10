@@ -303,14 +303,25 @@ jobs:
 
       - name: Verify downloaded release bundle checksums
         shell: bash
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if [ -z "${GITHUB_REF_NAME:-}" ] || [[ "${GITHUB_REF_NAME}" != v?* ]]; then
+            echo "ERROR: GITHUB_REF_NAME 缺失或不是合法的 v* 标签名: ${GITHUB_REF_NAME:-<empty>}" >&2
+            exit 1
+          fi
+          expected_prefix="guds-validator-${GITHUB_REF_NAME}-"
           if [ -L release-dist/SHA256SUMS ] || [ ! -f release-dist/SHA256SUMS ] || [ ! -s release-dist/SHA256SUMS ]; then
             echo "ERROR: release-dist/SHA256SUMS 不存在、为空或不是普通文件" >&2
             exit 1
           fi
 
-          LC_ALL=C awk '
+          EXPECTED_PREFIX="${expected_prefix}" LC_ALL=C awk '
+            BEGIN {
+              expected_prefix = ENVIRON["EXPECTED_PREFIX"]
+              prefix_len = length(expected_prefix)
+            }
             {
               if ($0 !~ /^[0-9a-f]{64}  [A-Za-z0-9._-]+$/) {
                 printf("ERROR: SHA256SUMS 行格式非法: %s\n", $0) > "/dev/stderr"
@@ -321,8 +332,8 @@ jobs:
                 printf("ERROR: SHA256SUMS 不允许登记自身: %s\n", fname) > "/dev/stderr"
                 exit 1
               }
-              if (fname !~ /^guds-validator-v/) {
-                printf("ERROR: SHA256SUMS 仅允许 guds-validator-v* 发布产物名: %s\n", fname) > "/dev/stderr"
+              if (index(fname, expected_prefix) != 1 || length(fname) <= prefix_len) {
+                printf("ERROR: SHA256SUMS 仅允许 %s* 发布产物名: %s\n", expected_prefix, fname) > "/dev/stderr"
                 exit 1
               }
               if (fname in seen) {
@@ -350,6 +361,10 @@ jobs:
             fi
             if [ "${base}" = "SHA256SUMS" ]; then
               continue
+            fi
+            if [[ "${base}" != "guds-validator-${GITHUB_REF_NAME}-"?* ]]; then
+              echo "ERROR: release-dist 包含与当前标签 (${GITHUB_REF_NAME}) 不匹配的发布产物名: ${base}" >&2
+              exit 1
             fi
             actual_names+=("${base}")
           done
@@ -380,6 +395,7 @@ jobs:
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-dist/guds-validator-v*
             release-dist/SHA256SUMS
