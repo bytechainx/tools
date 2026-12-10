@@ -1,7 +1,9 @@
-//! [INPUT]: 依赖 `guds_validator` 暴露的 `ALL_VALIDATE_CHECKS`、`ValidateOptions`、`ImpactOptions`、`ReleaseCheckOptions`、`run_validate`、`run_impact`、`run_release_check`、`ToolError`、`ValidationReport`、`to_json_pretty`、`to_json_string`、`CHECKER_VERSION` 与 `std` 进程及标准流
-//! [OUTPUT]: 提供 `guds-validator` 独立离线 CLI 二进制入口，支持 `validate`、`impact`、`release-check` 子命令、复用 `ToolError::to_json` 同构错误信封与 0/1/2 退出码契约
-//! [POS]: `guds-validator` 仓的唯一二进制组合根，负责命令行参数解析、防重复与防注入校验、JSON 与人类可读输出渲染及退出码映射
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+// [INPUT]: 依赖 `guds_validator` 暴露的 `ALL_VALIDATE_CHECKS`、`ValidateOptions`、`ImpactOptions`、`ReleaseCheckOptions`、`run_validate`、`run_impact`、`run_release_check`、`ToolError`、`ValidationReport`、`to_json_pretty`、`to_json_string`、`CHECKER_VERSION` 与 `std` 进程及标准流
+// [OUTPUT]: 提供 `guds-validator` 独立离线 CLI 二进制入口，支持 `validate`、`impact`、`release-check` 子命令、无参输出帮助退出 `0`、复用 `ToolError::to_json` 同构错误信封与 0/1/2 退出码契约
+// [POS]: `guds-validator` 仓的唯一二进制组合根，负责命令行参数解析、防重复与防注入校验、JSON 与人类可读输出渲染及退出码映射
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
+//! GUDS v1.0.0 独立离线 Rust 治理校验 CLI 入口。
 
 #![forbid(unsafe_code)]
 #![deny(
@@ -191,9 +193,7 @@ fn finish_report(report: &ValidationReport, format: OutputFormat) -> i32 {
 
 fn parse_cli(args: &[String]) -> Result<CliAction, ToolError> {
     let Some(first) = args.first() else {
-        return Err(invalid(
-            "缺少子命令，请使用 validate、impact 或 release-check（可用 --help 查看用法）",
-        ));
+        return Ok(CliAction::Help);
     };
     let rest = &args[1..];
     match first.as_str() {
@@ -484,6 +484,11 @@ mod tests {
 
     #[test]
     fn parse_cli_accepts_valid_subcommands_and_help_after_options() -> Result<(), String> {
+        let no_args = parse_cli(&[]).map_err(|e| e.to_string())?;
+        if !matches!(no_args, CliAction::Help) {
+            return Err(String::from("无参数调用应返回 Help 并退出 0"));
+        }
+
         let help_after =
             parse_cli(&s(&["validate", "--root", ".", "--help"])).map_err(|e| e.to_string())?;
         if !matches!(help_after, CliAction::Help) {
@@ -520,7 +525,7 @@ mod tests {
     #[test]
     fn parse_cli_rejects_duplicates_empty_values_and_injections() -> Result<(), String> {
         let invalid_cases: [&[&str]; 16] = [
-            &[],
+            &["--json"],
             &["unknown-cmd"],
             &["validate", "--unknown-flag"],
             &["validate", "--root", ".", "--root", "."],

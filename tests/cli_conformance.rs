@@ -1,5 +1,5 @@
 //! [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue`、`guds_validator::CHECKER_VERSION` 与 `std` 文件系统/时间库
-//! [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析、发布预检、工具错误及 14 类红队对抗回归场景的端到端 CLI 集成测试
+//! [OUTPUT]: 提供覆盖正例、4 类必拒反例、影响分析、发布预检、工具错误及 15 类红队对抗回归场景（含 R4 回归）的端到端 CLI 集成测试
 //! [POS]: `tests/` 下的独立 CLI 黑盒验收测试套件，在隔离临时工作区中端到端验证退出码 0/1/2、安全边界与 JSON 契约
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -14,9 +14,9 @@ use guds_validator::json::JsonValue;
 use guds_validator::CHECKER_VERSION;
 
 use common::{
-    build_crates_lock, build_evidence, build_matrix, build_ownership, expect_str,
-    expect_tool_error_envelope, finding_codes, run_cli, run_json, summary_field, TempWorkspace,
-    CONTRACTS_REL, EDGE_ROSTER_REL, VALID_COMMIT_SHA,
+    build_crates_lock, build_evidence, build_matrix, build_ownership, expect_release_contract,
+    expect_str, expect_tool_error_envelope, finding_codes, run_cli, run_json, summary_field,
+    TempWorkspace, CONTRACTS_REL, EDGE_ROSTER_REL, VALID_COMMIT_SHA,
 };
 
 const OWN_REL: &str =
@@ -261,17 +261,19 @@ fn release_check_not_ready_and_advisory_mode() -> Result<(), String> {
     let ws = TempWorkspace::new("release-check")?;
     ws.write_contract("acceptance-matrix.json", &build_matrix("NOT_RUN"))?;
 
-    let check_nr = |extra: &[&str], exit: i32, finding: &str| -> Result<JsonValue, String> {
+    let check_nr = |extra: &[&str],
+                    exit: i32,
+                    finding: &str,
+                    advisory: bool,
+                    total: i64|
+     -> Result<JsonValue, String> {
         let doc = ws.json("release-check", extra, exit)?;
-        expect_str(&doc, "status", "NOT_READY")?;
+        expect_release_contract(&doc, "NOT_READY", advisory, total, 0, 0)?;
         expect_code(&doc, finding)?;
         Ok(doc)
     };
-    check_nr(&[], 1, "GUDS.RELEASE.NOT_READY")?;
-    let adv = check_nr(&["--advisory"], 0, "GUDS.RELEASE.NOT_READY")?;
-    if summary_field(&adv, "readiness").and_then(JsonValue::as_str) != Some("NOT_READY") {
-        return Err(format!("advisory 须标注 readiness=NOT_READY，实际={adv:?}"));
-    }
+    check_nr(&[], 1, "GUDS.RELEASE.NOT_READY", false, 30)?;
+    check_nr(&["--advisory"], 0, "GUDS.RELEASE.NOT_READY", true, 30)?;
 
     let extra = build_matrix("PASS").replacen(
         "]}\n",
@@ -279,12 +281,12 @@ fn release_check_not_ready_and_advisory_mode() -> Result<(), String> {
         1,
     );
     ws.write_contract("acceptance-matrix.json", &extra)?;
-    check_nr(&[], 1, "GUDS.MATRIX.UNKNOWN_ID")?;
+    check_nr(&[], 1, "GUDS.MATRIX.UNKNOWN_ID", false, 31)?;
 
     let top_in_prog =
         build_matrix("PASS").replacen(r#""status":"READY""#, r#""status":"IN_PROGRESS""#, 1);
     ws.write_contract("acceptance-matrix.json", &top_in_prog)?;
-    check_nr(&[], 1, "GUDS.RELEASE.NOT_READY")?;
+    check_nr(&[], 1, "GUDS.RELEASE.NOT_READY", false, 30)?;
     Ok(())
 }
 
@@ -328,6 +330,12 @@ fn tool_errors_and_meta_flags_conform_to_contract() -> Result<(), String> {
     let (h_code, h_out, _) = run_cli(&["--help"])?;
     if h_code != 0 || !h_out.contains("validate") || !h_out.contains("release-check") {
         return Err(format!("--help 异常: code={h_code}, out={h_out}"));
+    }
+    let (empty_code, empty_out, _) = run_cli(&[])?;
+    if empty_code != 0 || !empty_out.contains("validate") || !empty_out.contains("release-check") {
+        return Err(format!(
+            "无参调用须输出帮助并退出 0: code={empty_code}, out={empty_out}"
+        ));
     }
     let (sub_h_code, sub_h_out, _) = run_cli(&["validate", "--root", root, "--help"])?;
     if sub_h_code != 0 || !sub_h_out.contains("validate") {
@@ -471,19 +479,21 @@ fn redteam_evidence_fail_stale_no_expiry_tz_and_missing_sha_blocked() -> Result<
 #[test]
 fn redteam_truncated_acceptance_matrix_never_ready_exit_1() -> Result<(), String> {
     let ws = TempWorkspace::new("redteam-trunc-matrix")?;
-    for payload in [
-        r#"{"schema_version":1,"status":"READY","items":[{"id":"AC-001","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
-        r#"{"schema_version":1,"status":"READY","items":[{"id":"FAKE-1","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
+    for (payload, expected_missing) in [
+        (
+            r#"{"schema_version":1,"status":"READY","items":[{"id":"AC-001","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
+            29,
+        ),
+        (
+            r#"{"schema_version":1,"status":"READY","items":[{"id":"FAKE-1","status":"PASS","evidence_refs":["ev-1"],"approval_ref":"appr-1"}]}"#,
+            30,
+        ),
     ] {
         ws.write_contract("acceptance-matrix.json", payload)?;
         let doc = ws.json("release-check", &[], 1)?;
-        expect_str(&doc, "status", "NOT_READY")?;
-        if summary_field(&doc, "readiness").and_then(JsonValue::as_str) != Some("NOT_READY")
-            || finding_codes(&doc)?.is_empty()
-        {
-            return Err(format!(
-                "截断矩阵必须输出 NOT_READY 与非空 findings: {doc:?}"
-            ));
+        expect_release_contract(&doc, "NOT_READY", false, 1, expected_missing, 0)?;
+        if finding_codes(&doc)?.is_empty() {
+            return Err(format!("截断矩阵必须输出非空 findings: {doc:?}"));
         }
     }
     Ok(())
@@ -640,4 +650,36 @@ fn redteam_impact_readme_reverse_closure_and_mutex_flags() -> Result<(), String>
         &ws.json("impact", &["--files", "a", "--base", "main"], 2)?,
         Some("impact"),
     )
+}
+
+/// 19. R4 红队对抗（`workspace` 显式成员抗 `exclude=["*"]`、`crates/foo*` 匹配 `crates/foo` 与缺 `edge-roster.json` 全量回退）。
+#[test]
+fn redteam_r4_workspace_glob_exclude_and_missing_edge_roster() -> Result<(), String> {
+    let ws_exc = TempWorkspace::new("redteam-r4-exc-star")?;
+    ws_exc.write_rel(
+        "infra/redisx/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/sub\"]\nexclude = [\"*\"]\n",
+    )?;
+    ws_exc.write_rel(
+        "infra/redisx/crates/sub/Cargo.toml",
+        "[package]\nname = \"redisx-sub\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../../type/decimalx\" }\n",
+    )?;
+    expect_code(&scan_deps(&ws_exc, 1)?, "GUDS.DEPENDENCY.FORBIDDEN")?;
+
+    let ws_glob = TempWorkspace::new("redteam-r4-glob-prefix")?;
+    ws_glob.write_rel(
+        "infra/redisx/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/foo*\"]\n",
+    )?;
+    ws_glob.write_rel(
+        "infra/redisx/crates/foo/Cargo.toml",
+        "[package]\nname = \"redisx-foo\"\nversion = \"0.1.0\"\n[dependencies]\ndecimalx = { path = \"../../../type/decimalx\" }\n",
+    )?;
+    expect_code(&scan_deps(&ws_glob, 1)?, "GUDS.DEPENDENCY.FORBIDDEN")?;
+
+    let ws_no_roster = TempWorkspace::new("redteam-r4-missing-roster")?;
+    fs::remove_file(ws_no_roster.root().join(EDGE_ROSTER_REL))
+        .map_err(|e| format!("移除 edge-roster.json 失败: {e}"))?;
+    let fb_doc = ws_no_roster.json("impact", &["--files", "type/kernel/src/lib.rs"], 0)?;
+    expect_fallback_full(&fb_doc, None)
 }

@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 `crate::deps::detect_cycles`、`crate::error::ToolError`、`crate::json::{parse_json, JsonValue}`、`crate::probe_optional_path` 与 `crate::read_contained_utf8_no_symlink`，解析工作区 `edge-roster.json` 与受管仓集合。
+// [OUTPUT]: 提供 `DepGraph`、`ReverseImpactOutcome`、`norm_repo_name`、`extract_roster_graph` 与 `expand_reverse_impact`，在 `type-unification-edges/v1` 下自动注入 Feature 008 基线边并执行反向 BFS 闭包展开与缺名册/畸形名册/环/未登记节点 fail-closed 判定。
+// [POS]: `src/impact.rs` 的依赖图提取与反向传递闭包子模块，与工作区 JS `guds-impact.mjs` 保持边语义、畸形名册校验与基线边完全同构。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! GUDS 跨仓依赖图提取与反向传递闭包分析引擎。
-//!
-//! [INPUT]: 依赖 `crate::deps::detect_cycles`、`crate::error::ToolError`、`crate::json::{parse_json, JsonValue}`、`crate::probe_optional_path` 与 `crate::read_contained_utf8_no_symlink`，解析工作区 `edge-roster.json` 与受管仓集合。
-//! [OUTPUT]: 提供 `DepGraph`、`ReverseImpactOutcome`、`norm_repo_name`、`extract_roster_graph` 与 `expand_reverse_impact`，在 `type-unification-edges/v1` 下自动注入 Feature 008 基线边并执行反向 BFS 闭包展开与环/未登记节点 fail-closed 判定。
-//! [POS]: `src/impact.rs` 的依赖图提取与反向传递闭包子模块，与工作区 JS `guds-impact.mjs` 保持边语义与基线边完全同构。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -63,6 +63,9 @@ pub(crate) fn expand_reverse_impact(
 ) -> Result<ReverseImpactOutcome, ToolError> {
     let roster_path = root.join(DEFAULT_EDGE_ROSTER_REL);
     if !crate::probe_optional_path(&roster_path)? {
+        if !subrepos.is_empty() && !subrepos.contains("*") {
+            return Ok(ReverseImpactOutcome::FallbackFull);
+        }
         return Ok(ReverseImpactOutcome::Expanded);
     }
     let raw = crate::read_contained_utf8_no_symlink(root, DEFAULT_EDGE_ROSTER_REL)?;
@@ -73,7 +76,9 @@ pub(crate) fn expand_reverse_impact(
     if doc.as_object().is_none() {
         return Ok(ReverseImpactOutcome::FallbackFull);
     }
-    let (adj, rev) = extract_roster_graph(&doc);
+    let Some((adj, rev)) = extract_roster_graph(&doc) else {
+        return Ok(ReverseImpactOutcome::FallbackFull);
+    };
     let has_unknown_node = adj.iter().any(|(from, tos)| {
         !known_names.contains(from) || tos.iter().any(|to| !known_names.contains(to))
     });
@@ -96,15 +101,17 @@ pub(crate) fn expand_reverse_impact(
     Ok(ReverseImpactOutcome::Expanded)
 }
 
-/// 从 `edge-roster.json` 文档提取正向与反向跨仓依赖图。
+/// 从 `edge-roster.json` 文档提取正向与反向跨仓依赖图；当名册结构或边条目畸形时返回 `None` 触发 fail-closed。
 ///
 /// 当 `policy_version == "type-unification-edges/v1"` 且 `type_crates` 非空时，自动注入
 /// `FEATURE_008_BASELINE_EDGES`；并依次收集 `baseline_edges`、`authorized_edges`（无需
 /// `authorized: true`）、`allowed_edges`（须 `authorized: true`）与 `edges` 中的有效授权边。
-pub(crate) fn extract_roster_graph(doc: &JsonValue) -> DepGraph {
+pub(crate) fn extract_roster_graph(doc: &JsonValue) -> Option<DepGraph> {
     let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
+    let is_type_unification =
+        doc.get("policy_version").and_then(JsonValue::as_str) == Some("type-unification-edges/v1");
     let has_type_crates = doc
         .get("type_crates")
         .and_then(JsonValue::as_array)
@@ -112,12 +119,26 @@ pub(crate) fn extract_roster_graph(doc: &JsonValue) -> DepGraph {
             arr.iter()
                 .any(|v| v.as_str().is_some_and(|s| !norm_repo_name(s).is_empty()))
         });
-    if doc.get("policy_version").and_then(JsonValue::as_str) == Some("type-unification-edges/v1")
-        && has_type_crates
-    {
+    if is_type_unification && has_type_crates {
         for &(from, to) in FEATURE_008_BASELINE_EDGES {
             add_graph_edge(&mut adj, &mut rev, from.to_string(), to.to_string());
         }
+    }
+
+    let mut has_any_edge_field = false;
+    for field in [
+        "baseline_edges",
+        "authorized_edges",
+        "allowed_edges",
+        "edges",
+    ] {
+        if let Some(val) = doc.get(field) {
+            val.as_array()?;
+            has_any_edge_field = true;
+        }
+    }
+    if !has_any_edge_field && !is_type_unification {
+        return None;
     }
 
     for (field, policy) in [
@@ -125,7 +146,9 @@ pub(crate) fn extract_roster_graph(doc: &JsonValue) -> DepGraph {
         ("authorized_edges", EdgeAuthPolicy::AllowImplicit),
         ("allowed_edges", EdgeAuthPolicy::RequireTrue),
     ] {
-        collect_named_edge_list(doc, field, policy, &mut adj, &mut rev);
+        if !collect_named_edge_list(doc, field, policy, &mut adj, &mut rev) {
+            return None;
+        }
     }
 
     let has_allowed = doc
@@ -136,8 +159,73 @@ pub(crate) fn extract_roster_graph(doc: &JsonValue) -> DepGraph {
             .get("authorized_edges")
             .and_then(JsonValue::as_array)
             .is_some();
-    collect_legacy_edges(doc, has_allowed, &mut adj, &mut rev);
-    (adj, rev)
+    if !collect_legacy_edges(doc, has_allowed, &mut adj, &mut rev) {
+        return None;
+    }
+    Some((adj, rev))
+}
+
+enum EntryEndpoints {
+    Pairs(Vec<String>, Vec<String>),
+    WildcardForbidden,
+}
+
+fn parse_optional_status(entry: &JsonValue) -> Option<&str> {
+    match entry.get("admission_status") {
+        None | Some(JsonValue::Null) => Some(""),
+        Some(JsonValue::Str(s)) => Some(s.trim()),
+        Some(_) => None,
+    }
+}
+
+fn is_valid_node_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_control)
+}
+
+fn parse_entry_endpoints(entry: &JsonValue, status: &str) -> Option<EntryEndpoints> {
+    entry.as_object()?;
+    if entry.get("from").is_some() || entry.get("to").is_some() {
+        let raw_f = entry.get("from").and_then(JsonValue::as_str)?;
+        let raw_t = entry.get("to").and_then(JsonValue::as_str)?;
+        if raw_f.chars().any(char::is_control) || raw_t.chars().any(char::is_control) {
+            return None;
+        }
+        if raw_f.contains('*') || raw_t.contains('*') {
+            return (status == "FORBIDDEN" && !raw_f.trim().is_empty() && !raw_t.trim().is_empty())
+                .then_some(EntryEndpoints::WildcardForbidden);
+        }
+        let (f, t) = (norm_repo_name(raw_f), norm_repo_name(raw_t));
+        if !is_valid_node_name(&f) || !is_valid_node_name(&t) {
+            return None;
+        }
+        return Some(EntryEndpoints::Pairs(vec![f], vec![t]));
+    }
+    if entry.get("from_repo").is_some() || entry.get("to_repo").is_some() {
+        let raw_f = entry.get("from_repo").and_then(JsonValue::as_str)?;
+        let raw_t = entry.get("to_repo").and_then(JsonValue::as_str)?;
+        if raw_f.chars().any(char::is_control) || raw_t.chars().any(char::is_control) {
+            return None;
+        }
+        if raw_f.contains('*') || raw_t.contains('*') {
+            return (status == "FORBIDDEN" && !raw_f.trim().is_empty() && !raw_t.trim().is_empty())
+                .then_some(EntryEndpoints::WildcardForbidden);
+        }
+        let froms: Vec<String> = raw_f
+            .split(',')
+            .map(norm_repo_name)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let tos: Vec<String> = raw_t
+            .split(',')
+            .map(norm_repo_name)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if froms.is_empty() || tos.is_empty() {
+            return None;
+        }
+        return Some(EntryEndpoints::Pairs(froms, tos));
+    }
+    None
 }
 
 fn collect_named_edge_list(
@@ -146,15 +234,17 @@ fn collect_named_edge_list(
     policy: EdgeAuthPolicy,
     adj: &mut BTreeMap<String, BTreeSet<String>>,
     rev: &mut BTreeMap<String, BTreeSet<String>>,
-) {
+) -> bool {
     let Some(arr) = doc.get(field).and_then(JsonValue::as_array) else {
-        return;
+        return true;
     };
     for entry in arr {
-        let status = entry
-            .get("admission_status")
-            .and_then(JsonValue::as_str)
-            .map_or("", str::trim);
+        let Some(status) = parse_optional_status(entry) else {
+            return false;
+        };
+        let Some(endpoints) = parse_entry_endpoints(entry, status) else {
+            return false;
+        };
         if status == "FORBIDDEN" {
             continue;
         }
@@ -166,23 +256,11 @@ fn collect_named_edge_list(
         if !permitted {
             continue;
         }
-        if entry.get("from").is_some() || entry.get("to").is_some() {
-            if let (Some(f), Some(t)) = (
-                entry
-                    .get("from")
-                    .and_then(JsonValue::as_str)
-                    .map(norm_repo_name),
-                entry
-                    .get("to")
-                    .and_then(JsonValue::as_str)
-                    .map(norm_repo_name),
-            ) {
-                add_graph_edge(adj, rev, f, t);
-            }
-        } else {
-            add_repo_pair_edges(entry, adj, rev);
+        if let EntryEndpoints::Pairs(froms, tos) = endpoints {
+            insert_endpoint_pairs(adj, rev, &froms, &tos);
         }
     }
+    true
 }
 
 fn collect_legacy_edges(
@@ -190,19 +268,24 @@ fn collect_legacy_edges(
     has_allowed: bool,
     adj: &mut BTreeMap<String, BTreeSet<String>>,
     rev: &mut BTreeMap<String, BTreeSet<String>>,
-) {
+) -> bool {
     let Some(arr) = doc.get("edges").and_then(JsonValue::as_array) else {
-        return;
+        return true;
     };
     for entry in arr {
-        let status = entry
-            .get("admission_status")
-            .and_then(JsonValue::as_str)
-            .map_or("", str::trim);
+        let Some(status) = parse_optional_status(entry) else {
+            return false;
+        };
+        let Some(endpoints) = parse_entry_endpoints(entry, status) else {
+            return false;
+        };
         let auth = entry.get("authorized").and_then(JsonValue::as_bool);
         if status == "FORBIDDEN" || auth == Some(false) {
             continue;
         }
+        let EntryEndpoints::Pairs(froms, tos) = endpoints else {
+            continue;
+        };
         let has_direct_ft = entry.get("from").is_some() && entry.get("to").is_some();
         if has_allowed && !has_direct_ft {
             continue;
@@ -217,32 +300,21 @@ fn collect_legacy_edges(
             _ => false,
         };
         if admitted {
-            add_repo_pair_edges(entry, adj, rev);
+            insert_endpoint_pairs(adj, rev, &froms, &tos);
         }
     }
+    true
 }
 
-fn add_repo_pair_edges(
-    entry: &JsonValue,
+fn insert_endpoint_pairs(
     adj: &mut BTreeMap<String, BTreeSet<String>>,
     rev: &mut BTreeMap<String, BTreeSet<String>>,
+    froms: &[String],
+    tos: &[String],
 ) {
-    let fr = entry
-        .get("from_repo")
-        .or_else(|| entry.get("from"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    let tr = entry
-        .get("to_repo")
-        .or_else(|| entry.get("to"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    if fr.is_empty() || tr.is_empty() || fr.contains('*') || tr.contains('*') {
-        return;
-    }
-    for f in fr.split(',').map(norm_repo_name).filter(|s| !s.is_empty()) {
-        for t in tr.split(',').map(norm_repo_name).filter(|s| !s.is_empty()) {
-            add_graph_edge(adj, rev, f.clone(), t);
+    for f in froms {
+        for t in tos {
+            add_graph_edge(adj, rev, f.clone(), t.clone());
         }
     }
 }
@@ -266,7 +338,32 @@ fn add_graph_edge(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    static GRAPH_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Result<Self, String> {
+            let seq = GRAPH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "guds-impact-graph-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn parse_doc(raw: &str) -> Result<JsonValue, String> {
         parse_json(raw).map_err(|e| format!("测试 JSON 解析失败：{e}"))
@@ -277,7 +374,9 @@ mod tests {
         let doc = parse_doc(
             r#"{"policy_version":"type-unification-edges/v1","type_crates":["kernel","decimalx","temporal","domainx"],"allowed_edges":[{"from":"bea.rs","to":"kernel","authorized":true}]}"#,
         )?;
-        let (adj, rev) = extract_roster_graph(&doc);
+        let Some((adj, rev)) = extract_roster_graph(&doc) else {
+            return Err(String::from("合法 type-unification-edges/v1 名册不应失败"));
+        };
         if !adj.get("decimalx").is_some_and(|s| s.contains("kernel")) {
             return Err(String::from(
                 "type-unification-edges/v1 须注入 decimalx -> kernel 基线边",
@@ -298,7 +397,10 @@ mod tests {
         let empty_tc = parse_doc(
             r#"{"policy_version":"type-unification-edges/v1","type_crates":[],"allowed_edges":[]}"#,
         )?;
-        if !extract_roster_graph(&empty_tc).0.is_empty() {
+        let Some((empty_adj, _)) = extract_roster_graph(&empty_tc) else {
+            return Err(String::from("空 allowed_edges 合法名册不应失败"));
+        };
+        if !empty_adj.is_empty() {
             return Err(String::from(
                 "type_crates 为空时不应注入 Feature 008 基线边",
             ));
@@ -315,7 +417,9 @@ mod tests {
                 "allowed_edges":[{"from":"e","to":"c","authorized":true},{"from":"f","to":"c"}]
             }"#,
         )?;
-        let (adj, _) = extract_roster_graph(&doc);
+        let Some((adj, _)) = extract_roster_graph(&doc) else {
+            return Err(String::from("合法三类边清单不应返回 None"));
+        };
         if !adj.get("a").is_some_and(|s| s.contains("b")) || adj.contains_key("x") {
             return Err(format!("baseline_edges 授权策略异常：{adj:?}"));
         }
@@ -329,11 +433,63 @@ mod tests {
     }
 
     #[test]
+    fn malformed_roster_fields_and_missing_roster_trigger_fallback() -> Result<(), String> {
+        for raw in [
+            r#"{"schema_version":1}"#,
+            r#"{"allowed_edges":"not-an-array"}"#,
+            r#"{"edges":{}}"#,
+            r#"{"baseline_edges":123}"#,
+            r#"{"authorized_edges":null}"#,
+            r#"{"allowed_edges":[{"from":"a"}]}"#,
+            r#"{"edges":[{"edge_id":"E-99"}]}"#,
+            r#"{"edges":[{"from_repo":"infra/*","to_repo":"type/*","admission_status":"AUTHORIZED"}]}"#,
+            r#"{"edges":[{"from_repo":"yahoo.rs","to_repo":" , , ","admission_status":"AUTHORIZED"}]}"#,
+        ] {
+            let doc = parse_doc(raw)?;
+            if extract_roster_graph(&doc).is_some() {
+                return Err(format!("畸形名册须返回 None 触发 FallbackFull：{raw}"));
+            }
+        }
+        let wildcard_forbidden = parse_doc(
+            r#"{"edges":[{"from_repo":"infra/*","to_repo":"type/*","admission_status":"FORBIDDEN"}]}"#,
+        )?;
+        if extract_roster_graph(&wildcard_forbidden).is_none() {
+            return Err(String::from("合法通配 FORBIDDEN 边不应触发畸形回退"));
+        }
+
+        let guard = TempDirGuard::new("missing-roster")?;
+        let known = BTreeSet::from([String::from("kernel")]);
+        let mut subs = BTreeSet::from([String::from("kernel")]);
+        let missing =
+            expand_reverse_impact(&guard.0, &known, &mut subs).map_err(|e| e.to_string())?;
+        if missing != ReverseImpactOutcome::FallbackFull {
+            return Err(format!(
+                "缺失名册且 subrepos 非空须 FallbackFull：{missing:?}"
+            ));
+        }
+        let mut empty_subs = BTreeSet::new();
+        let no_sub =
+            expand_reverse_impact(&guard.0, &known, &mut empty_subs).map_err(|e| e.to_string())?;
+        if no_sub != ReverseImpactOutcome::Expanded {
+            return Err(format!(
+                "缺失名册但 subrepos 为空应保持 Expanded：{no_sub:?}"
+            ));
+        }
+        let mut star_subs = BTreeSet::from([String::from("*")]);
+        let star =
+            expand_reverse_impact(&guard.0, &known, &mut star_subs).map_err(|e| e.to_string())?;
+        if star != ReverseImpactOutcome::Expanded {
+            return Err(format!("缺失名册且已含 * 应保持 Expanded：{star:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reverse_closure_matches_workspace_kernel_affected_subrepos() -> Result<(), String> {
-        let base =
-            std::env::temp_dir().join(format!("guds-impact-graph-kernel-{}", std::process::id()));
-        let roster_dir =
-            base.join("specs/features/040-global-eight-unification-type-storage/contracts");
+        let guard = TempDirGuard::new("kernel")?;
+        let roster_dir = guard
+            .0
+            .join("specs/features/040-global-eight-unification-type-storage/contracts");
         std::fs::create_dir_all(&roster_dir).map_err(|e| e.to_string())?;
         std::fs::write(
             roster_dir.join("edge-roster.json"),
@@ -371,8 +527,8 @@ mod tests {
         .map(String::from)
         .collect();
         let mut subs = BTreeSet::from([String::from("kernel")]);
-        let outcome = expand_reverse_impact(&base, &known, &mut subs).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&base);
+        let outcome =
+            expand_reverse_impact(&guard.0, &known, &mut subs).map_err(|e| e.to_string())?;
         if outcome != ReverseImpactOutcome::Expanded {
             return Err(format!("合法依赖图不应触发全量回退：{outcome:?}"));
         }
@@ -395,10 +551,10 @@ mod tests {
 
     #[test]
     fn reverse_expand_cycle_and_unregistered_node_trigger_fallback() -> Result<(), String> {
-        let base =
-            std::env::temp_dir().join(format!("guds-impact-graph-fallback-{}", std::process::id()));
-        let roster_dir =
-            base.join("specs/features/040-global-eight-unification-type-storage/contracts");
+        let guard = TempDirGuard::new("fallback")?;
+        let roster_dir = guard
+            .0
+            .join("specs/features/040-global-eight-unification-type-storage/contracts");
         std::fs::create_dir_all(&roster_dir).map_err(|e| e.to_string())?;
         let known: BTreeSet<String> = ["temporal", "domainx"]
             .into_iter()
@@ -411,7 +567,7 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         let mut subs = BTreeSet::from([String::from("temporal")]);
-        let cyc = expand_reverse_impact(&base, &known, &mut subs).map_err(|e| e.to_string())?;
+        let cyc = expand_reverse_impact(&guard.0, &known, &mut subs).map_err(|e| e.to_string())?;
         if cyc != ReverseImpactOutcome::FallbackFull {
             return Err(format!("含环依赖图须触发 fail-closed 全量回退：{cyc:?}"));
         }
@@ -422,8 +578,8 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         let mut subs2 = BTreeSet::from([String::from("temporal")]);
-        let unreg = expand_reverse_impact(&base, &known, &mut subs2).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(&base);
+        let unreg =
+            expand_reverse_impact(&guard.0, &known, &mut subs2).map_err(|e| e.to_string())?;
         if unreg != ReverseImpactOutcome::FallbackFull {
             return Err(format!(
                 "含未登记节点的依赖图须触发 fail-closed 全量回退：{unreg:?}"

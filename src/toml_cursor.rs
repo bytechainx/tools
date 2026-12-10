@@ -1,9 +1,9 @@
+// [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::{insert_dotted, TVal}` 与 `crate::error::ToolError`。
+// [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`Cursor` 及返回 `Result<_, ToolError>` 的纯迭代 TOML 词法与值解析方法。
+// [POS]: `guds-validator` 的 TOML 词法底层，仅由 `crate::cargo_toml` 消费，强制 64 层嵌套上限与 UTF-8 转义边界 fail-closed 安全。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! Cargo.toml 词法游标与字符串转义解码子模块。
-//!
-//! [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::{insert_dotted, TVal}` 与 `crate::error::ToolError`。
-//! [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`Cursor` 及返回 `Result<_, ToolError>` 的纯迭代 TOML 词法与值解析方法。
-//! [POS]: `guds-validator` 的 TOML 词法底层，仅由 `crate::cargo_toml` 消费，强制 64 层嵌套上限与 UTF-8 转义边界 fail-closed 安全。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::BTreeMap;
 
@@ -259,7 +259,7 @@ impl<'a> Cursor<'a> {
             }
             Frame::Inline { map, keys } => {
                 let entry_keys = std::mem::take(keys);
-                insert_dotted(map, &entry_keys, val);
+                insert_dotted(map, &entry_keys, val)?;
                 (b'}', "Cargo.toml 内联表条目后缺少 ',' 或未闭合 '}'")
             }
         };

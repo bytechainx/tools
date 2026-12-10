@@ -1,5 +1,5 @@
 //! [INPUT]: 依赖 `guds-validator` 独立二进制（`CARGO_BIN_EXE_guds-validator`）、`guds_validator::json::{parse_json, JsonValue}`、`guds_validator::CHECKER_VERSION` 与 `std` 进程/文件系统
-//! [OUTPUT]: 提供跨集成测试共享的 `TempWorkspace`、`run_cli`、`run_json`、`write_base_contracts`、夹具构造器与 JSON 断言基座
+//! [OUTPUT]: 提供跨集成测试共享的 `TempWorkspace`、`run_cli`、`run_json`、`write_base_contracts`、`expect_release_contract`、夹具构造器与 JSON 断言基座
 //! [POS]: `tests/common/` 下的唯一共享测试基座，仅容纳全部集成测试共同调用的最小核心辅助设施（零豁免属性与零 `dead_code`）
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -185,7 +185,7 @@ pub(crate) fn run_cli(args: &[&str]) -> Result<(i32, String, String), String> {
     Ok((code, stdout, stderr))
 }
 
-/// 执行 `guds-validator`、校验期望退出码并将标准输出/错误流解析为 `JsonValue`。
+/// 执行 `guds-validator`、校验期望退出码并严格从 `stdout` 解析合法 `JsonValue`（禁止回退解析 `stderr`）。
 pub(crate) fn run_json(args: &[&str], expected_code: i32) -> Result<JsonValue, String> {
     let (code, stdout, stderr) = run_cli(args)?;
     if code != expected_code {
@@ -193,12 +193,14 @@ pub(crate) fn run_json(args: &[&str], expected_code: i32) -> Result<JsonValue, S
             "命令 {args:?} 退出码期望 {expected_code}，实际 {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         ));
     }
-    let text = if stdout.trim().is_empty() {
-        stderr.as_str()
-    } else {
-        stdout.as_str()
-    };
-    parse_json(text).map_err(|e| format!("命令 {args:?} 解析 JSON 失败: {e}\n原始输出:\n{text}"))
+    if stdout.trim().is_empty() {
+        return Err(format!(
+            "命令 {args:?} 的 --json 输出 stdout 为空（禁止回退解析 stderr）\nstderr:\n{stderr}"
+        ));
+    }
+    parse_json(&stdout).map_err(|e| {
+        format!("命令 {args:?} 解析 stdout JSON 失败: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    })
 }
 
 /// 断言 JSON 顶层字符串字段等于期望值。
@@ -255,6 +257,47 @@ pub(crate) fn expect_tool_error_envelope(
     }
     if !finding_codes(doc)?.is_empty() {
         return Err(format!("工具错误信封 findings 必须为空: {doc:?}"));
+    }
+    Ok(())
+}
+
+/// 校验 `release-check` 报告的顶层 `readiness`/`advisory` 展开与摘要计数键（`total_items`/`missing_count`/`duplicate_count`）。
+pub(crate) fn expect_release_contract(
+    doc: &JsonValue,
+    expected_readiness: &str,
+    expected_advisory: bool,
+    expected_total: i64,
+    expected_missing: i64,
+    expected_duplicate: i64,
+) -> Result<(), String> {
+    expect_str(doc, "status", expected_readiness)?;
+    expect_str(doc, "readiness", expected_readiness)?;
+    if doc.get("advisory").and_then(JsonValue::as_bool) != Some(expected_advisory) {
+        return Err(format!(
+            "release-check 顶层 advisory 期望 {expected_advisory}，实际={:?}",
+            doc.get("advisory")
+        ));
+    }
+    let summary = doc
+        .get("summary")
+        .ok_or_else(|| format!("release-check 报告缺少 summary 对象: {doc:?}"))?;
+    if summary.get("advisory").and_then(JsonValue::as_bool) != Some(expected_advisory) {
+        return Err(format!(
+            "release-check summary.advisory 期望 {expected_advisory}，实际={:?}",
+            summary.get("advisory")
+        ));
+    }
+    for (key, expected) in [
+        ("total_items", expected_total),
+        ("missing_count", expected_missing),
+        ("duplicate_count", expected_duplicate),
+    ] {
+        let actual = summary.get(key).and_then(JsonValue::as_i64);
+        if actual != Some(expected) {
+            return Err(format!(
+                "release-check summary.{key} 期望 {expected}，实际={actual:?}（summary={summary:?}）"
+            ));
+        }
     }
     Ok(())
 }

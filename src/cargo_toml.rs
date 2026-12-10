@@ -1,9 +1,9 @@
+// [INPUT]: 接收 Cargo.toml UTF-8 原文与工作区路径，依赖 crate::error::ToolError 与 crate::toml_cursor
+// [OUTPUT]: 导出 CargoManifest（含 workspace_exclude）、CargoDep、RelPathKind、parse_cargo_manifest、validate_rel_segments、resolve_cargo_rel_no_symlink 与带排除及扇出上限的 expand_workspace_members
+// [POS]: guds-validator 的 TOML 依赖解析与工作区成员防越界/防软链/防通配符 DoS 展开子模块，仅由 crate::deps 消费
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! `Cargo.toml` 依赖清单解析与工作区成员安全展开模块（纯 std 零外部依赖）。
-//!
-//! [INPUT]: 接收 `Cargo.toml` UTF-8 原文与工作区路径，依赖 `crate::error::ToolError` 与 `crate::toml_cursor`。
-//! [OUTPUT]: 导出 `CargoManifest`（含 `workspace_exclude`）、`CargoDep`、`RelPathKind`、`parse_cargo_manifest`、`validate_rel_segments`、`resolve_cargo_rel_no_symlink` 与带排除及扇出上限的 `expand_workspace_members`。
-//! [POS]: `guds-validator` 的 TOML 依赖解析与工作区成员防越界/防软链/防通配符 DoS 展开子模块，仅由 `crate::deps` 消费。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -271,21 +271,34 @@ fn apply_dep_val(rec: &mut RawDep, sub: &[String], val: TVal) {
     }
 }
 
-pub(crate) fn insert_dotted(mut map: &mut BTreeMap<String, TVal>, keys: &[String], val: TVal) {
+pub(crate) fn insert_dotted(
+    mut map: &mut BTreeMap<String, TVal>,
+    keys: &[String],
+    val: TVal,
+) -> Result<(), ToolError> {
     let Some((last, prefix)) = keys.split_last() else {
-        return;
+        return Ok(());
     };
     for seg in prefix {
         let entry = map
             .entry(seg.clone())
             .or_insert_with(|| TVal::Tbl(BTreeMap::new()));
-        if !matches!(entry, TVal::Tbl(_)) {
-            *entry = TVal::Tbl(BTreeMap::new());
-        }
-        let TVal::Tbl(next) = entry else { return };
+        let TVal::Tbl(next) = entry else {
+            return Err(toml_parse_err(format!(
+                "Cargo.toml 存在重复键或标量与子表冲突：{}",
+                keys.join(".")
+            )));
+        };
         map = next;
     }
+    if map.contains_key(last) {
+        return Err(toml_parse_err(format!(
+            "Cargo.toml 存在重复键：{}",
+            keys.join(".")
+        )));
+    }
     map.insert(last.clone(), val);
+    Ok(())
 }
 
 fn parse_header(c: &mut Cursor<'_>) -> Result<(Sec, Option<String>), ToolError> {
@@ -477,18 +490,31 @@ pub(crate) fn expand_workspace_members(
     let mut expanded = BTreeSet::new();
     for raw in members {
         let segs = validate_rel_segments(repo, raw, RelPathKind::WorkspaceMember)?;
+        if segs.iter().any(|s| s.contains(['?', '[', ']'])) {
+            return Err(ToolError::InvalidArg(format!(
+                "仓库 {repo} 的 [workspace].members 包含不支持的通配元字符：{raw}"
+            )));
+        }
         if segs.is_empty() {
             continue;
         }
+        let last_idx = segs.len().saturating_sub(1);
         let mut current = vec![repo_rel.to_string()];
-        for seg in &segs {
-            current = step_member_segment(root, repo, repo_rel, &current, seg, &exclude_patterns)?;
+        for (idx, seg) in segs.iter().enumerate() {
+            current = step_member_segment(
+                root,
+                (repo, repo_rel),
+                &current,
+                seg,
+                &exclude_patterns,
+                idx == last_idx,
+            )?;
             if current.is_empty() {
                 break;
             }
         }
         for dir in current {
-            if dir != repo_rel && !is_excluded_member(repo_rel, &dir, &exclude_patterns) {
+            if dir != repo_rel && !is_excluded_member(repo_rel, &dir, &exclude_patterns, true) {
                 expanded.insert(dir);
                 if expanded.len() > MAX_WORKSPACE_MEMBERS {
                     return Err(fanout_err(repo, repo_rel));
@@ -499,47 +525,63 @@ pub(crate) fn expand_workspace_members(
     Ok(expanded.into_iter().collect())
 }
 
-fn is_excluded_member(repo_rel: &str, cand_rel: &str, patterns: &[Vec<String>]) -> bool {
+fn has_glob_meta(pat: &[String]) -> bool {
+    pat.iter().any(|s| s.contains(['*', '?', '[', ']']))
+}
+
+fn is_excluded_member(
+    repo_rel: &str,
+    cand_rel: &str,
+    patterns: &[Vec<String>],
+    include_glob: bool,
+) -> bool {
     let sub = cand_rel
         .strip_prefix(repo_rel)
         .and_then(|s| s.strip_prefix('/'))
         .unwrap_or(cand_rel);
     let segs: Vec<&str> = sub.split('/').filter(|s| !s.is_empty()).collect();
     patterns.iter().any(|pat| {
-        !pat.is_empty()
-            && segs.len() >= pat.len()
-            && pat
-                .iter()
-                .zip(segs.iter())
-                .all(|(p, s)| wildcard_match(p, s))
+        if pat.is_empty() {
+            return false;
+        }
+        if has_glob_meta(pat) {
+            include_glob
+                && segs.len() == pat.len()
+                && pat.iter().zip(&segs).all(|(p, s)| wildcard_match(p, s))
+        } else {
+            segs.len() >= pat.len() && pat.iter().zip(&segs).all(|(p, s)| p == s)
+        }
     })
 }
 
 fn step_member_segment(
     root: &Path,
-    repo: &str,
-    repo_rel: &str,
+    (repo, repo_rel): (&str, &str),
     dirs: &[String],
     seg: &str,
     exclude_patterns: &[Vec<String>],
+    is_final: bool,
 ) -> Result<Vec<String>, ToolError> {
-    let is_glob = seg.contains('*') || seg.contains('?');
+    let is_glob = seg.contains('*');
     let mut next = BTreeSet::new();
+    let mut push_cand = |cand: String, path: &Path| -> Result<(), ToolError> {
+        if is_excluded_member(repo_rel, &cand, exclude_patterns, is_final) {
+            return Ok(());
+        }
+        if check_dir_no_symlink(path, "安全策略拒绝穿越符号链接 workspace 成员目录")?
+        {
+            next.insert(cand);
+            if next.len() > MAX_WORKSPACE_MEMBERS {
+                return Err(fanout_err(repo, repo_rel));
+            }
+        }
+        Ok(())
+    };
     for dir_rel in dirs {
         if !is_glob {
             let cand = format!("{dir_rel}/{seg}");
-            if is_excluded_member(repo_rel, &cand, exclude_patterns) {
-                continue;
-            }
-            if check_dir_no_symlink(
-                &root.join(&cand),
-                "安全策略拒绝穿越符号链接 workspace 成员目录",
-            )? {
-                next.insert(cand);
-                if next.len() > MAX_WORKSPACE_MEMBERS {
-                    return Err(fanout_err(repo, repo_rel));
-                }
-            }
+            let path = root.join(&cand);
+            push_cand(cand, &path)?;
             continue;
         }
         let dir_path = root.join(dir_rel);
@@ -552,19 +594,8 @@ fn step_member_segment(
             let entry = entry_res.map_err(|e| io_err(&dir_path, e.to_string()))?;
             let fname = entry.file_name();
             let Some(name) = fname.to_str() else { continue };
-            if !wildcard_match(seg, name) {
-                continue;
-            }
-            let cand = format!("{dir_rel}/{name}");
-            if is_excluded_member(repo_rel, &cand, exclude_patterns) {
-                continue;
-            }
-            if check_dir_no_symlink(&entry.path(), "安全策略拒绝穿越符号链接 workspace 成员目录")?
-            {
-                next.insert(cand);
-                if next.len() > MAX_WORKSPACE_MEMBERS {
-                    return Err(fanout_err(repo, repo_rel));
-                }
+            if wildcard_match(seg, name) {
+                push_cand(format!("{dir_rel}/{name}"), &entry.path())?;
             }
         }
     }
@@ -598,10 +629,17 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{parse_cargo_manifest, validate_rel_segments, wildcard_match, RelPathKind};
+    use super::{
+        expand_workspace_members, insert_dotted, parse_cargo_manifest, validate_rel_segments,
+        wildcard_match, RelPathKind, TVal,
+    };
     use crate::error::ToolError;
+
+    static CT_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
     fn parses_root_target_workspace_dotted_keys_members_and_exclude() -> Result<(), String> {
@@ -630,7 +668,7 @@ mod tests {
             return Err(format!("exclude 不符：{:?}", m.workspace_exclude));
         }
         let pkgs: BTreeSet<&str> = m.deps.iter().map(|d| d.pkg.as_str()).collect();
-        for exp in [
+        let expected = [
             "decimalx",
             "temporal",
             "kernel",
@@ -640,10 +678,9 @@ mod tests {
             "kafkax",
             "natsx",
             "postgresx",
-        ] {
-            if !pkgs.contains(exp) {
-                return Err(format!("应提取依赖 {exp}，实际={pkgs:?}"));
-            }
+        ];
+        if let Some(miss) = expected.iter().find(|&&e| !pkgs.contains(e)) {
+            return Err(format!("应提取依赖 {miss}，实际={pkgs:?}"));
         }
         if validate_rel_segments("a", "../escape", RelPathKind::WorkspaceMember).is_ok()
             || validate_rel_segments("a", "/etc", RelPathKind::WorkspaceMember).is_ok()
@@ -669,6 +706,52 @@ mod tests {
         for (label, src) in cases {
             if !matches!(parse_cargo_manifest(src), Err(ToolError::Parse { .. })) {
                 return Err(format!("{label} 必须返回 Err(ToolError::Parse)"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_exclude_glob_exact_depth_and_dotted_dup_keys() -> Result<(), String> {
+        let seq = CT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("guds-ct-{}-{seq}", std::process::id()));
+        for sub in ["repo/crates/sub", "repo/crates/foo", "repo/top"] {
+            fs::create_dir_all(root.join(sub)).map_err(|e| e.to_string())?;
+        }
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let run = |ms: &[&str], ex: &[&str]| {
+            expand_workspace_members(&root, "repo", "repo", &sv(ms), &sv(ex))
+        };
+        let (kept, foo_hit, lit_ex) = (
+            run(&["crates/sub", "*"], &["*"]).map_err(|e| e.to_string())?,
+            run(&["crates/foo*"], &[]).map_err(|e| e.to_string())?,
+            run(&["crates/sub"], &["crates"]).map_err(|e| e.to_string())?,
+        );
+        let (bad_q, bad_br) = (run(&["crates/foo?"], &[]), run(&["crates/[a]"], &[]));
+        let _ = fs::remove_dir_all(&root);
+        if kept != vec!["repo/crates/sub"]
+            || foo_hit != vec!["repo/crates/foo"]
+            || !lit_ex.is_empty()
+            || !matches!(bad_q, Err(ToolError::InvalidArg(_)))
+            || !matches!(bad_br, Err(ToolError::InvalidArg(_)))
+        {
+            return Err(format!(
+                "成员展开或排除异常：{kept:?} / {foo_hit:?} / {lit_ex:?}"
+            ));
+        }
+        let mut tbl = BTreeMap::new();
+        let put = |m: &mut BTreeMap<String, TVal>, ks: &[&str], v: &str| {
+            insert_dotted(m, &sv(ks), TVal::Str(v.into()))
+        };
+        put(&mut tbl, &["foo", "path"], "../a").map_err(|e| e.to_string())?;
+        put(&mut tbl, &["foo", "version"], "0.1").map_err(|e| e.to_string())?;
+        for dup in [
+            put(&mut tbl, &["foo", "path"], "../b"),
+            put(&mut tbl, &["foo"], "1"),
+            put(&mut tbl, &["foo", "path", "x"], "1"),
+        ] {
+            if !matches!(dup, Err(ToolError::Parse { .. })) {
+                return Err(String::from("insert_dotted 必须拒绝重复键与标量/子表冲突"));
             }
         }
         Ok(())

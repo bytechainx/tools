@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 `crate::error`、`crate::json` 与 `crate::read_json_file`，读取类型所有权注册表与 `crates.lock.json`。
+// [OUTPUT]: 导出 `check_type_ownership` 与 `pub(crate) scan_ac17_hygiene`，校验类型名与所有者声明完备性、零重复所有者、受管仓库与路径一致性及共享 AC-17 卫生约束。
+// [POS]: `guds-validator` 的类型所有权唯一性与共享 AC-17 卫生扫描引擎。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! GUDS 类型唯一所有权校验引擎。
-//!
-//! [INPUT]: 依赖 `crate::error`、`crate::json` 与 `crate::read_json_file`，读取类型所有权注册表与 `crates.lock.json`。
-//! [OUTPUT]: 导出 `check_type_ownership`，校验类型名与所有者声明完备性、零重复所有者、受管仓库与路径一致性及 AC-17 卫生约束。
-//! [POS]: `guds-validator` 的类型所有权唯一性校验引擎。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -41,7 +41,7 @@ pub fn check_type_ownership(
         ));
     }
 
-    scan_ac17_hygiene(&ownership_doc, &file_rel, "$", &mut findings);
+    scan_ac17_hygiene(&ownership_doc, &file_rel, &mut findings);
 
     let (entries, prefix) = match &ownership_doc {
         JsonValue::Array(arr) => (arr.as_slice(), "$"),
@@ -296,19 +296,23 @@ fn emit_duplicate_findings(
 }
 
 /// 递归执行 AC-17 卫生检查：拦截 GitHub Issue/PR 编号或链接引用及 `.local` 忽略路径外链。
-fn scan_ac17_hygiene(val: &JsonValue, file_rel: &str, path: &str, findings: &mut Vec<Finding>) {
+pub(crate) fn scan_ac17_hygiene(doc: &JsonValue, file: &str, findings: &mut Vec<Finding>) {
+    scan_ac17_hygiene_at(doc, file, "$", findings);
+}
+
+fn scan_ac17_hygiene_at(val: &JsonValue, file_rel: &str, path: &str, findings: &mut Vec<Finding>) {
     match val {
         JsonValue::Str(s) => check_hygiene_text(s, file_rel, path, findings),
         JsonValue::Array(arr) => {
             for (idx, item) in arr.iter().enumerate() {
-                scan_ac17_hygiene(item, file_rel, &format!("{path}[{idx}]"), findings);
+                scan_ac17_hygiene_at(item, file_rel, &format!("{path}[{idx}]"), findings);
             }
         }
         JsonValue::Object(map) => {
             for (k, v) in map {
                 let next = format!("{path}.{k}");
                 check_hygiene_text(k, file_rel, &next, findings);
-                scan_ac17_hygiene(v, file_rel, &next, findings);
+                scan_ac17_hygiene_at(v, file_rel, &next, findings);
             }
         }
         _ => {}

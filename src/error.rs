@@ -185,7 +185,8 @@ impl ValidationReport {
     /// 固定包含：`schema_version`、`checker_version`、`command`、`status`、`summary`、`findings`；
     /// 当 `command == "impact"` 时额外在顶层展开与 JS 同构的 `changed_files`、`affected_checks`、
     /// `affected_subrepos`、`unknown_files`、`fallback_full`、`base_ref`、`head_ref`、`matched_rules`、
-    /// `affected_gates` 与 `all_checks`，同时完整保留 `summary` 兼容。
+    /// `affected_gates` 与 `all_checks`；当 `command == "release-check"` 时在顶层展开 `readiness`
+    /// 与 `advisory`，同时完整保留 `summary` 兼容。
     pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert(
@@ -228,6 +229,19 @@ impl ValidationReport {
                         .collect(),
                 ),
             );
+        } else if self.command == "release-check" {
+            let readiness = self
+                .summary
+                .get("readiness")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::Str(self.status.clone()));
+            let advisory = self
+                .summary
+                .get("advisory")
+                .cloned()
+                .unwrap_or(JsonValue::Bool(false));
+            map.insert(String::from("readiness"), readiness);
+            map.insert(String::from("advisory"), advisory);
         }
         map.insert(String::from("summary"), self.summary.clone());
         map.insert(
@@ -383,6 +397,7 @@ mod tests {
         assert_eq!(ready_report.exit_code(), 0);
 
         let mut adv_summary = BTreeMap::new();
+        adv_summary.insert(String::from("readiness"), JsonValue::str("NOT_READY"));
         adv_summary.insert(String::from("advisory"), JsonValue::Bool(true));
         let advisory_report = ValidationReport {
             command: String::from("release-check"),
@@ -391,6 +406,17 @@ mod tests {
             ..pass_report.clone()
         };
         assert_eq!(advisory_report.exit_code(), 0);
+        let adv_json = advisory_report.to_json();
+        assert_eq!(
+            adv_json.get("readiness").and_then(JsonValue::as_str),
+            Some("NOT_READY"),
+            "release-check 顶层必须展开 readiness"
+        );
+        assert_eq!(
+            adv_json.get("advisory").and_then(JsonValue::as_bool),
+            Some(true),
+            "release-check 顶层必须展开 advisory"
+        );
 
         let err_report = ValidationReport {
             status: String::from("ERROR"),

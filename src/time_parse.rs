@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 `crate::error::ToolError` 与 `std::time::{SystemTime, UNIX_EPOCH}`，接收 RFC 3339 字符串与系统 UTC 时钟。
+// [OUTPUT]: 提供 `parse_rfc3339_ns`、`parse_now_arg`、`current_utc_ns` 与 `rfc3339_instants_equal`，执行零浮点、零 `as` 转换的公历闰年校验与 UTC 纳秒换算。
+// [POS]: `src/evidence.rs` 的时间解析与窗口比较子模块，为证据回执新鲜度与过期窗口校验提供统一 UTC 纳秒基准。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! RFC 3339 时间戳严格解析、UTC 纪元纳秒换算与时间比较工具。
-//!
-//! [INPUT]: 依赖 `crate::error::ToolError` 与 `std::time::{SystemTime, UNIX_EPOCH}`，接收 RFC 3339 字符串与系统 UTC 时钟。
-//! [OUTPUT]: 提供 `parse_rfc3339_ns`、`parse_now_arg`、`current_utc_ns` 与 `rfc3339_instants_equal`，执行零浮点、零 `as` 转换的公历闰年校验与 UTC 纳秒换算。
-//! [POS]: `src/evidence.rs` 的时间解析与窗口比较子模块，为证据回执新鲜度与过期窗口校验提供统一 UTC 纳秒基准。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

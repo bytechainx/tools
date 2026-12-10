@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 crate::cargo_toml、crate::error、crate::json、crate::read_json_file 与 crate::read_contained_utf8_no_symlink，解析 crates.lock.json、edge-roster.json（含 forbidden_layers）与子仓根/工作区成员 Cargo.toml
+// [OUTPUT]: 导出 parse_cargo_deps、detect_cycles 与 check_dependencies，校验节点引用、禁止层/边、白名单越权边、跨仓包名冲突并检测全部简单依赖环
+// [POS]: guds-validator 的依赖图合规与循环依赖阻断核心引擎
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! GUDS 跨仓依赖图、FL-01/自定义禁止层、白名单越权边与显式 DFS 判环引擎。
-//!
-//! [INPUT]: 依赖 `crate::cargo_toml`、`crate::error`、`crate::json`、`crate::read_json_file` 与 `crate::read_contained_utf8_no_symlink`，解析 `crates.lock.json`、`edge-roster.json`（含 `forbidden_layers`）与子仓根/工作区成员 `Cargo.toml`。
-//! [OUTPUT]: 导出 `parse_cargo_deps`、`detect_cycles` 与 `check_dependencies`，校验节点引用、禁止层/边、白名单越权边并检测全部简单依赖环。
-//! [POS]: `guds-validator` 的依赖图合规与循环依赖阻断核心引擎。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -189,7 +189,7 @@ struct EdgeRoster {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ManifestOrigin {
     Root,
-    WorkspaceMember,
+    Member,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,18 +243,43 @@ fn parse_lock_repos(lock_doc: &JsonValue, lock_path: &Path) -> Result<LockEntrie
     Ok((nodes, entries))
 }
 
+#[derive(Default)]
+struct ScanAcc {
+    aliases: BTreeMap<String, String>,
+    pkg_owners: BTreeMap<String, String>,
+    m_pkgs: BTreeMap<String, BTreeSet<String>>,
+    manifests: Vec<ScannedManifest>,
+}
+
+impl ScanAcc {
+    fn register_pkg(&mut self, key: &str, repo: &str, path: &str) -> Result<(), ToolError> {
+        if let Some(prev) = self.pkg_owners.get(key) {
+            if prev != repo {
+                let msg =
+                    format!("跨仓包名冲突：包 {key} 已由仓库 {prev} 注册，与仓库 {repo} 冲突");
+                return Err(parse_err(path, msg));
+            }
+        } else {
+            self.pkg_owners.insert(key.into(), repo.into());
+        }
+        self.aliases
+            .entry(key.into())
+            .or_insert_with(|| repo.into());
+        Ok(())
+    }
+}
+
 fn scan_local_cargo_edges(
     root: &Path,
     entries: &[(String, String)],
     roster: &EdgeRoster,
     edges: &mut BTreeMap<(String, String), String>,
 ) -> Result<usize, ToolError> {
-    // alias_to_node：包名/规范别名 -> 仓库节点名映射
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut acc = ScanAcc::default();
     for (name, _) in entries {
-        aliases.insert(norm_key(name), name.clone());
+        acc.aliases.insert(norm_key(name), name.clone());
         if let Some(stem) = name.strip_suffix(".rs").filter(|s| !s.is_empty()) {
-            aliases
+            acc.aliases
                 .entry(norm_key(stem))
                 .or_insert_with(|| name.clone());
         }
@@ -265,35 +290,24 @@ fn scan_local_cargo_edges(
         .chain(&roster.explicit_unauth)
         .chain(&roster.type_allowed);
     for (f, t) in known {
-        aliases.entry(norm_key(f)).or_insert_with(|| f.clone());
-        aliases.entry(norm_key(t)).or_insert_with(|| t.clone());
+        acc.aliases.entry(norm_key(f)).or_insert_with(|| f.clone());
+        acc.aliases.entry(norm_key(t)).or_insert_with(|| t.clone());
     }
-    let (mut manifests, mut m_pkgs) = (Vec::new(), BTreeMap::new());
     for (name, rel_path) in entries {
         if !rel_path.is_empty() {
-            scan_repo_manifests(
-                root,
-                name,
-                rel_path,
-                &mut aliases,
-                &mut m_pkgs,
-                &mut manifests,
-            )?;
+            scan_repo_manifests(root, name, rel_path, &mut acc)?;
         }
     }
-    let scanned = manifests.len();
-    for (repo, src, origin, manifest) in manifests {
+    let scanned = acc.manifests.len();
+    for (repo, src, origin, manifest) in acc.manifests {
         for dep in manifest.deps {
             let dk = norm_key(&dep.pkg);
-            let Some(target) = aliases.get(&dk) else {
+            let Some(target) = acc.aliases.get(&dk) else {
                 continue;
             };
             if *target == repo {
-                let is_m = m_pkgs.get(&repo).is_some_and(|ps| ps.contains(&dk));
-                if origin == ManifestOrigin::WorkspaceMember
-                    || is_m
-                    || (dep.is_dev && dep.is_dot_path())
-                {
+                let is_m = acc.m_pkgs.get(&repo).is_some_and(|ps| ps.contains(&dk));
+                if origin == ManifestOrigin::Member || is_m || (dep.is_dev && dep.is_dot_path()) {
                     continue;
                 }
             }
@@ -309,9 +323,7 @@ fn scan_repo_manifests(
     root: &Path,
     name: &str,
     rel_path: &str,
-    aliases: &mut BTreeMap<String, String>,
-    m_pkgs: &mut BTreeMap<String, BTreeSet<String>>,
-    manifests: &mut Vec<ScannedManifest>,
+    acc: &mut ScanAcc,
 ) -> Result<(), ToolError> {
     let Some(cargo_rel) = resolve_cargo_rel_no_symlink(root, rel_path)? else {
         return Ok(());
@@ -319,7 +331,7 @@ fn scan_repo_manifests(
     let parsed = read_cargo_manifest(root, &cargo_rel)?;
     let root_key = parsed.pkg_name.as_deref().map(norm_key);
     if let Some(ref k) = root_key {
-        aliases.entry(k.clone()).or_insert_with(|| name.to_string());
+        acc.register_pkg(k, name, &cargo_rel)?;
     }
     let dirs = expand_workspace_members(
         root,
@@ -328,7 +340,8 @@ fn scan_repo_manifests(
         &parsed.workspace_members,
         &parsed.workspace_exclude,
     )?;
-    manifests.push((name.to_string(), cargo_rel, ManifestOrigin::Root, parsed));
+    acc.manifests
+        .push((name.to_string(), cargo_rel, ManifestOrigin::Root, parsed));
     for m_rel in dirs {
         let Some(m_cargo) = resolve_cargo_rel_no_symlink(root, &m_rel)? else {
             continue;
@@ -336,19 +349,13 @@ fn scan_repo_manifests(
         let m_parsed = read_cargo_manifest(root, &m_cargo)?;
         if let Some(pkg) = m_parsed.pkg_name.as_deref() {
             let pk = norm_key(pkg);
-            aliases
-                .entry(pk.clone())
-                .or_insert_with(|| name.to_string());
+            acc.register_pkg(&pk, name, &m_cargo)?;
             if root_key.as_deref() != Some(pk.as_str()) && pk != norm_key(name) {
-                m_pkgs.entry(name.to_string()).or_default().insert(pk);
+                acc.m_pkgs.entry(name.to_string()).or_default().insert(pk);
             }
         }
-        manifests.push((
-            name.to_string(),
-            m_cargo,
-            ManifestOrigin::WorkspaceMember,
-            m_parsed,
-        ));
+        acc.manifests
+            .push((name.into(), m_cargo, ManifestOrigin::Member, m_parsed));
     }
     Ok(())
 }
@@ -373,10 +380,10 @@ fn evaluate_edge(
         let msg = format!("依赖边 {from} -> {to} 缺失 crates.lock.json 引用：{d}");
         findings.push(Finding::new("GUDS.DEPENDENCY.MISSING_REF", src, &key, msg));
     }
-    let v = if let Some(reason) = roster.forbidden.get(&pair) {
+    let v = if let Some(why) = roster.forbidden.get(&pair) {
         Some((
             "GUDS.DEPENDENCY.FORBIDDEN",
-            format!("命中禁止依赖边：{from} -> {to}（{reason}）"),
+            format!("命中禁止依赖边：{from} -> {to}（{why}）"),
         ))
     } else if roster.explicit_unauth.contains(&pair) {
         Some((
@@ -660,31 +667,24 @@ mod tests {
             r#""edges":[{"from_repo":"bad","to_repo":"dec","admission_status":"REJECTED"}]}"#,
         ))?;
         let roster = load_edge_roster(&doc, "r.json", &[]);
-        let nodes = ["a", "b", "adp", "ch", "dec", "omit", "bad"].map(String::from);
-        let nodes: BTreeSet<String> = nodes.into_iter().collect();
+        let nodes: BTreeSet<String> = ["a", "b", "adp", "ch", "dec", "omit", "bad"]
+            .map(String::from)
+            .into();
         let mut out = Vec::new();
-        let pairs = [
-            ("a", "b"),
-            ("ch", "dec"),
-            ("adp", "ch"),
-            ("omit", "dec"),
-            ("bad", "dec"),
-        ];
-        for (f, t) in pairs {
-            evaluate_edge(f, t, "s", &nodes, &roster, &mut out);
+        for pair in ["a:b", "ch:dec", "adp:ch", "omit:dec", "bad:dec"] {
+            if let Some((f, t)) = pair.split_once(':') {
+                evaluate_edge(f, t, "s", &nodes, &roster, &mut out);
+            }
         }
         let fl01 = out.iter().filter(|f| f.path == "ch->dec").count();
         let unauth = out
             .iter()
             .filter(|f| f.code.ends_with("UNAUTHORIZED"))
             .count();
-        let has = |s: &str| out.iter().any(|f| f.message.contains(s));
-        let ok = fl01 == 1
-            && unauth == 2
-            && has("CUSTOM-99")
-            && has("FL-01 宪法禁止")
-            && has("FL-02 禁止回连");
-        if !ok {
+        let ok = ["CUSTOM-99", "FL-01 宪法禁止", "FL-02 禁止回连"]
+            .iter()
+            .all(|s| out.iter().any(|f| f.message.contains(s)));
+        if fl01 != 1 || unauth != 2 || !ok {
             return Err(format!("禁止层去重或白名单拒止异常：{out:?}"));
         }
         Ok(())
@@ -693,14 +693,16 @@ mod tests {
     #[test]
     fn toml_dos_escapes_workspace_exclude_and_member_fl01() -> Result<(), String> {
         let deep = format!("a = {}{}", "[".repeat(100), "]".repeat(100));
-        for src in [
+        let bad_tomls = [
             deep.as_str(),
             "[package]\nname=\"\\中\"\n",
             "[package]\nd=\"\"\"\nx\n",
-        ] {
-            if !matches!(parse_cargo_manifest(src), Err(ToolError::Parse { .. })) {
-                return Err(format!("非法 TOML 必须报错：{src}"));
-            }
+        ];
+        if bad_tomls
+            .iter()
+            .any(|s| !matches!(parse_cargo_manifest(s), Err(ToolError::Parse { .. })))
+        {
+            return Err(String::from("非法 TOML 必须返回 Err(ToolError::Parse)"));
         }
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("guds-deps-{}-{seq}", std::process::id()));
@@ -711,36 +713,44 @@ mod tests {
             }
             fs::write(&p, body).map_err(|e| e.to_string())
         };
-        let lock_j =
+        let lock_s =
             r#"{"repos":[{"name":"ch","path":"infra/ch"},{"name":"dec","path":"type/dec"}]}"#;
-        let ros_j = r#"{"infra_crates":["ch"],"type_crates":["dec"],"forbidden_layers":[{"id":"FL-01","from_layer":"infra","to_layer":"type","reason":"禁连"}]}"#;
-        wf("crates.lock.json", lock_j)?;
-        wf("edge-roster.json", ros_j)?;
-        wf(
-            "type/dec/Cargo.toml",
-            "[workspace]\nmembers=[\"crates/*\"]\nexclude=[\"crates/excl\"]\n",
-        )?;
-        wf(
-            "type/dec/crates/wire/Cargo.toml",
-            "[package]\nname=\"dec-wire\"\n",
-        )?;
-        wf(
-            "type/dec/crates/excl/Cargo.toml",
-            "[package]\nname=\"dec-bad\"\n[dependencies]\nch=\"0.1\"\n",
-        )?;
-        wf(
-            "infra/ch/Cargo.toml",
-            "[package]\nname=\"ch\"\n[dependencies]\ndec-wire=\"0.1\"\n",
-        )?;
+        let ros_s = r#"{"infra_crates":["ch"],"type_crates":["dec"],"forbidden_layers":[{"id":"FL-01","from_layer":"infra","to_layer":"type","reason":"禁连"}]}"#;
+        let wire_s = "[package]\nname=\"dec-wire\"\n";
+        let excl_s = "[package]\nname=\"dec-bad\"\n[dependencies]\nch=\"0.1\"\n";
+        for (rp, body) in [
+            ("crates.lock.json", lock_s),
+            ("edge-roster.json", ros_s),
+            (
+                "type/dec/Cargo.toml",
+                "[workspace]\nmembers=[\"crates/*\"]\nexclude=[\"crates/excl\"]\n",
+            ),
+            ("type/dec/crates/wire/Cargo.toml", wire_s),
+            ("type/dec/crates/excl/Cargo.toml", excl_s),
+            (
+                "infra/ch/Cargo.toml",
+                "[package]\nname=\"ch\"\n[dependencies]\ndec-wire=\"0.1\"\n",
+            ),
+        ] {
+            wf(rp, body)?;
+        }
         let (lock, ros) = (dir.join("crates.lock.json"), dir.join("edge-roster.json"));
-        let r = check_dependencies(&dir, &lock, Some(&ros), true);
-        let _ = fs::remove_dir_all(&dir);
-        let (out, _) = r.map_err(|e| e.to_string())?;
-        let fl01 = out
+        let (out, _) =
+            check_dependencies(&dir, &lock, Some(&ros), true).map_err(|e| e.to_string())?;
+        let has_fl01 = out
             .iter()
             .any(|f| f.code == "GUDS.DEPENDENCY.FORBIDDEN" && f.path == "ch->dec");
-        if !fl01 || out.iter().any(|f| f.code == "GUDS.DEPENDENCY.CYCLE") {
+        let has_cyc = out.iter().any(|f| f.code == "GUDS.DEPENDENCY.CYCLE");
+        if !has_fl01 || has_cyc {
+            let _ = fs::remove_dir_all(&dir);
             return Err(format!("member 应触发 FL-01 且 exclude 不得被扫：{out:?}"));
+        }
+        wf("infra/ch/Cargo.toml", "[package]\nname=\"dec_wire\"\n")?;
+        let clash = check_dependencies(&dir, &lock, Some(&ros), true);
+        let _ = fs::remove_dir_all(&dir);
+        if !matches!(clash, Err(ToolError::Parse { ref detail, .. }) if detail.contains("跨仓包名冲突"))
+        {
+            return Err(format!("跨仓同名包必须返回 Parse 冲突错误：{clash:?}"));
         }
         Ok(())
     }

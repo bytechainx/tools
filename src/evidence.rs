@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::time_parse`、`crate::probe_optional_path` 与 `crate::read_json_file`，校验 `ci-check-evidence/v1` 证据回执文件或契约证据预检夹具。
+// [OUTPUT]: 导出 `check_evidence` 与 `check_evidence_with_digest`，执行缺证必拒、必填字段、五态枚举、实盘准入、`sha256:` 归一化摘要比对、`STALE` 映射与 RFC 3339 过期窗口校验。
+// [POS]: `guds-validator` 的证据完备性与新鲜度校验核心引擎。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! GUDS 证据回执校验与新鲜度门禁引擎。
-//!
-//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::time_parse`、`crate::probe_optional_path` 与 `crate::read_json_file`，校验 `ci-check-evidence/v1` 证据回执文件或契约证据预检夹具。
-//! [OUTPUT]: 导出 `check_evidence` 与 `check_evidence_with_digest`，执行缺证必拒、必填字段、五态枚举、实盘准入、`STALE` 映射与 RFC 3339 过期窗口校验。
-//! [POS]: `guds-validator` 的证据完备性与新鲜度校验核心引擎。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -117,7 +117,10 @@ pub fn check_evidence_with_digest(
             Some(ns) => ns,
             None => current_utc_ns()?,
         };
-        let manifest_digest = match expected_contract_digest.filter(|s| !s.is_empty()) {
+        let manifest_digest = match expected_contract_digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(d) => Some(d.to_string()),
             None => load_manifest_contract_digest(contracts_dir)?,
         };
@@ -183,6 +186,7 @@ fn load_manifest_contract_digest(contracts_dir: &Path) -> Result<Option<String>,
         .get("source_contract_digest")
         .or_else(|| doc.get("contract_digest"))
         .and_then(JsonValue::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string))
 }
@@ -351,15 +355,13 @@ fn validate_freshness_and_expiry(
         .and_then(|m| m.get("contract_digest"))
         .filter(|v| !matches!(v, JsonValue::Null))
     {
-        match raw_cd.as_str().filter(|s| !s.is_empty()) {
+        match raw_cd.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             Some(actual) => {
-                if ctx
-                    .expected_contract_digest
-                    .is_some_and(|exp| actual != exp)
-                {
-                    let exp = ctx.expected_contract_digest.unwrap_or("");
-                    let msg = format!("证据 summary.contract_digest（{actual}）与工作区 projection-manifest.json 摘要（{exp}）不一致");
-                    ctx.stale(findings, "summary.contract_digest", msg);
+                if let Some(exp) = ctx.expected_contract_digest {
+                    if norm_digest(actual) != norm_digest(exp) {
+                        let msg = format!("证据 summary.contract_digest（{actual}）与工作区 projection-manifest.json 摘要（{exp}）不一致");
+                        ctx.stale(findings, "summary.contract_digest", msg);
+                    }
                 }
             }
             None => ctx.invalid(
@@ -532,6 +534,11 @@ fn validate_evidence_fixtures(
     checked
 }
 
+fn norm_digest(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_prefix("sha256:").unwrap_or(&lower).to_string()
+}
+
 fn non_empty_str(val: Option<&JsonValue>) -> Option<&str> {
     val.and_then(JsonValue::as_str)
         .map(str::trim)
@@ -585,11 +592,24 @@ mod tests {
     fn enforce_gate_validates_sha_expiry_digest_and_exact_enums() {
         let ok = eval_gate(
             &mk(&format!(
-                r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z","contract_digest":"abc123"}}"#
+                r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z","contract_digest":"sha256:ABC123"}}"#
             )),
             Some("abc123"),
         );
-        assert!(ok.is_empty(), "合法实盘证据应通过，实际={ok:?}");
+        assert!(
+            ok.is_empty(),
+            "带 sha256: 前缀的合法实盘证据应通过，实际={ok:?}"
+        );
+        let ok_rev = eval_gate(
+            &mk(&format!(
+                r#""commit_sha":"{SHA}","result":"PASS","exit_code":0,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z","contract_digest":"abc123"}}"#
+            )),
+            Some("SHA256:ABC123"),
+        );
+        assert!(
+            ok_rev.is_empty(),
+            "清单带 SHA256: 前缀时双端归一化应通过，实际={ok_rev:?}"
+        );
 
         let stale = eval_gate(
             &mk(&format!(

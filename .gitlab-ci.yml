@@ -19,3 +19,4 @@ rust-verify:
     - cargo test --locked --all-features
     - cargo test --locked --doc
     - cargo package --locked --no-verify
+    - RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features

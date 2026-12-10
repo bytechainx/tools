@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_json_file` 与 `crate::release`，读取 GUDS 契约目录中的注册表、错误码表与验收矩阵 JSON。
+// [OUTPUT]: 导出 `check_registry_and_contracts`，重导出 `check_release_readiness`，并向 `crate::release` 提供验收矩阵结构校验与通用辅助函数。
+// [POS]: `guds-validator` 的契约完整性与跨文件引用一致性核心引擎。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! GUDS 契约注册表校验引擎与发布预检兼容门面。
-//!
-//! [INPUT]: 依赖 `crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_json_file` 与 `crate::release`，读取 GUDS 契约目录中的注册表、错误码表与验收矩阵 JSON。
-//! [OUTPUT]: 导出 `check_registry_and_contracts`，重导出 `check_release_readiness`，并向 `crate::release` 提供验收矩阵结构校验与通用辅助函数。
-//! [POS]: `guds-validator` 的契约完整性与跨文件引用一致性核心引擎。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

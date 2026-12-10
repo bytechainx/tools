@@ -16,8 +16,8 @@ use guds_validator::impact::analyze_impact;
 use guds_validator::json::JsonValue;
 
 use common::{
-    build_crates_lock, build_evidence, build_matrix, expect_str, expect_tool_error_envelope,
-    run_cli, run_json, summary_field, TempWorkspace, CONTRACTS_REL,
+    build_crates_lock, build_evidence, build_matrix, expect_release_contract, expect_str,
+    expect_tool_error_envelope, run_cli, run_json, summary_field, TempWorkspace, CONTRACTS_REL,
 };
 
 const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
@@ -153,32 +153,30 @@ fn aidd_exit_code_0_1_2_contract_boundaries() -> Result<(), String> {
     let (ws, outer) = TempWorkspace::nested("aidd-exit-codes")?;
     let root = ws.root_str()?;
 
-    // 退出码 0 边界：元开关、合法 validate、impact 与完整 release-check。
+    // 退出码 0 边界：无参帮助、元开关、合法 validate、impact 与完整 release-check。
+    let (empty_code, empty_out, _) = run_cli(&[])?;
     let (h_code, _, _) = run_cli(&["--help"])?;
     let (v_code, _, _) = run_cli(&["--version"])?;
-    if h_code != 0 || v_code != 0 {
+    if empty_code != 0 || !empty_out.contains("validate") || h_code != 0 || v_code != 0 {
         return Err(format!(
-            "--help/--version 必须退出 0，实际=({h_code}, {v_code})"
+            "无参/--help/--version 必须退出 0 并输出帮助，实际=({empty_code}, {h_code}, {v_code})"
         ));
     }
     expect_str(&ws.json("validate", &[], 0)?, "status", "PASS")?;
-    expect_str(
-        &ws.json("impact", &["--files", "type/kernel/src/lib.rs"], 0)?,
-        "status",
-        "PASS",
-    )?;
-    let rel_ok = ws.json("release-check", &[], 0)?;
-    if summary_field(&rel_ok, "readiness").and_then(JsonValue::as_str) != Some("READY") {
-        return Err(format!("全 PASS 发布预检应为 READY，实际={rel_ok:?}"));
+    let imp_ok = ws.json("impact", &["--files", "type/kernel/src/lib.rs"], 0)?;
+    expect_str(&imp_ok, "status", "PASS")?;
+    if summary_field(&imp_ok, "fallback_full").and_then(JsonValue::as_bool) != Some(false) {
+        return Err(format!("合法内核路径影响分析不应全量回退，实际={imp_ok:?}"));
     }
+    let rel_ok = ws.json("release-check", &[], 0)?;
+    expect_release_contract(&rel_ok, "READY", false, 30, 0, 0)?;
 
     // 退出码 1 边界：未就绪矩阵在严格模式返回 1，在 advisory 模式返回 0。
     ws.write_contract("acceptance-matrix.json", &build_matrix("NOT_RUN"))?;
-    expect_str(&ws.json("release-check", &[], 1)?, "status", "NOT_READY")?;
+    let rel_nr = ws.json("release-check", &[], 1)?;
+    expect_release_contract(&rel_nr, "NOT_READY", false, 30, 0, 0)?;
     let adv_doc = ws.json("release-check", &["--advisory"], 0)?;
-    if summary_field(&adv_doc, "readiness").and_then(JsonValue::as_str) != Some("NOT_READY") {
-        return Err(format!("advisory 预检应标注 NOT_READY，实际={adv_doc:?}"));
-    }
+    expect_release_contract(&adv_doc, "NOT_READY", true, 30, 0, 0)?;
 
     // 退出码 2 边界：参数错误、不存在根目录、重复 JSON 键与语法损坏 JSON。
     let missing_root = outer.join("does-not-exist");

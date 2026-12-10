@@ -1,9 +1,9 @@
+// [INPUT]: 依赖 `crate::impact_graph`、`crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_contained_utf8_no_symlink`、`crate::ALL_VALIDATE_CHECKS` 与 `std::process::Command`，接收显式变更文件列表或 Git diff 引用范围。
+// [OUTPUT]: 导出 `analyze_impact`，结合 `crates.lock.json` 与 `impact_graph` 反向传递闭包输出受影响的 GUDS 检查项、子仓、Gate 与是否触发全量回退。
+// [POS]: `guds-validator` 的精准路径映射、Git 差异采集与未知路径 fail-closed 影响分析主入口。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! GUDS 变更影响分析引擎（与工作区 W3 规则同构，fail-closed 全量回退）。
-//!
-//! [INPUT]: 依赖 `crate::impact_graph`、`crate::error`、`crate::json`、`crate::probe_optional_path`、`crate::read_contained_utf8_no_symlink`、`crate::ALL_VALIDATE_CHECKS` 与 `std::process::Command`，接收显式变更文件列表或 Git diff 引用范围。
-//! [OUTPUT]: 导出 `analyze_impact`，结合 `crates.lock.json` 与 `impact_graph` 反向传递闭包输出受影响的 GUDS 检查项、子仓、Gate 与是否触发全量回退。
-//! [POS]: `guds-validator` 的精准路径映射、Git 差异采集与未知路径 fail-closed 影响分析主入口。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -660,32 +660,65 @@ mod tests {
 
     #[test]
     fn bad_lock_path_exclusive_args_and_codepoint_order() -> Result<(), String> {
-        let base = std::env::temp_dir().join(format!("guds-impact-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempDirGuard(
+            std::env::temp_dir().join(format!("guds-impact-lock-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&guard.0).map_err(|e| e.to_string())?;
         std::fs::write(
-            base.join("crates.lock.json"),
+            guard.0.join("crates.lock.json"),
             r#"{"schema_version":1,"repos":[{"name":"evil","path":"../escape"}]}"#,
         )
         .map_err(|e| e.to_string())?;
         let bad_lock = analyze_impact(
-            &base,
+            &guard.0,
             None,
             None,
             Some(&[String::from("type/temporal/src/lib.rs")]),
         );
         let mutex_err = analyze_impact(
-            &base,
+            &guard.0,
             Some("main"),
             None,
             Some(&[String::from("type/temporal/src/lib.rs")]),
         );
-        let _ = std::fs::remove_dir_all(&base);
         if !matches!(bad_lock, Err(ToolError::InvalidArg(_))) {
             return Err(format!("越界 lock path 须抛 InvalidArg，实际={bad_lock:?}"));
         }
         if !matches!(mutex_err, Err(ToolError::InvalidArg(_))) {
             return Err(format!(
                 "files 与 base 互斥须抛 InvalidArg，实际={mutex_err:?}"
+            ));
+        }
+        std::fs::write(
+            guard.0.join("crates.lock.json"),
+            r#"{"schema_version":1,"repos":[{"name":"kernel","path":"type/kernel"}]}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let (_, missing_roster) = analyze_impact(
+            &guard.0,
+            None,
+            None,
+            Some(&[String::from("type/kernel/src/lib.rs")]),
+        )
+        .map_err(|e| e.to_string())?;
+        if missing_roster
+            .get("fallback_full")
+            .and_then(JsonValue::as_bool)
+            != Some(true)
+            || missing_roster
+                .get("affected_subrepos")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_str).collect::<Vec<_>>())
+                != Some(vec!["*"])
+        {
+            return Err(format!(
+                "缺失 edge-roster.json 且命中子仓须触发 fallback_full=true 与 [*]，实际={missing_roster:?}"
             ));
         }
         let (_, summary) = analyze_impact(

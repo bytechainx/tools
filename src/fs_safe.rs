@@ -1,9 +1,9 @@
+// [INPUT]: 依赖标准库 std::fs、std::io、std::path、crate::error::ToolError、crate::json 与 crate::MAX_FILE_BYTES
+// [OUTPUT]: 导出公开安全读取函数 read_utf8_no_symlink、read_contained_utf8_no_symlink、read_json_file 及 crate 内部路径探测 ensure_root_dir、probe_optional_path
+// [POS]: guds-validator 的文件系统安全边界底层，由 crate 根重导出供全部校验子模块复用，杜绝符号链接穿越、TOCTOU 替换与大文件内存耗尽
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+
 //! 无软链安全文件读取、祖先链校验与受控目录边界防护模块。
-//!
-//! [INPUT]: 依赖标准库 `std::fs`、`std::io`、`std::path`、`crate::error::ToolError`、`crate::json` 与 `crate::MAX_FILE_BYTES`。
-//! [OUTPUT]: 导出公开安全读取函数 `read_utf8_no_symlink`、`read_contained_utf8_no_symlink`、`read_json_file` 及 crate 内部路径探测 `ensure_root_dir`、`probe_optional_path`。
-//! [POS]: `guds-validator` 的文件系统安全边界底层，由 `crate` 根重导出供全部校验子模块复用，杜绝符号链接穿越、TOCTOU 替换与大文件内存耗尽。
-//! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -207,6 +207,55 @@ fn validate_regular_file_meta(meta: &fs::Metadata, display_path: &Path) -> Resul
     Ok(())
 }
 
+/// 按 Linux 目标架构返回 `O_NOFOLLOW | O_NONBLOCK` 标志位；未知架构回退为 `0`（依赖后续 `(dev, ino)` 与 `fstat` 校验）。
+#[cfg(target_os = "linux")]
+const fn linux_safe_open_flags() -> i32 {
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    ))]
+    {
+        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800)
+        0x20000 | 0x800
+    }
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))]
+    {
+        // O_NOFOLLOW (0x8000) | O_NONBLOCK (0x800)
+        0x8000 | 0x800
+    }
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    {
+        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x80)
+        0x20000 | 0x80
+    }
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64",
+    )))]
+    {
+        0
+    }
+}
+
 fn read_bounded_utf8(
     target: &Path,
     display_path: &Path,
@@ -216,8 +265,8 @@ fn read_bounded_utf8(
     opts.read(true);
     #[cfg(target_os = "linux")]
     {
-        // Linux O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800)，阻断打开窗口软链替换与 FIFO 阻塞。
-        opts.custom_flags(0x20000 | 0x800);
+        // 按目标架构附加 O_NOFOLLOW | O_NONBLOCK，阻断打开窗口软链替换与 FIFO 阻塞。
+        opts.custom_flags(linux_safe_open_flags());
     }
     let file = opts
         .open(target)

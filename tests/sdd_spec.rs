@@ -1,5 +1,5 @@
 //! [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue` 与 `std::fs`
-//! [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 5 项规范回归的 SDD 规格不变量测试套件
+//! [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 6 项规范/R4 对抗回归的 SDD 规格不变量测试套件
 //! [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 SDD 规格验证测试，锁定需求规格与实现行为同构
 //! [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -12,8 +12,9 @@ use std::fs;
 use guds_validator::json::JsonValue;
 
 use common::{
-    build_crates_lock, build_evidence, build_matrix, build_ownership, expect_str,
-    expect_tool_error_envelope, finding_codes, summary_field, TempWorkspace, CONTRACTS_REL,
+    build_crates_lock, build_evidence, build_matrix, build_ownership, expect_release_contract,
+    expect_str, expect_tool_error_envelope, finding_codes, summary_field, TempWorkspace,
+    CONTRACTS_REL, VALID_COMMIT_SHA,
 };
 
 fn expect_finding(doc: &JsonValue, code: &str) -> Result<(), String> {
@@ -138,16 +139,14 @@ fn sdd_capability_5_impact_precision_and_fail_closed() -> Result<(), String> {
 fn sdd_capability_6_evidence_and_release_check_ready_vs_blocked() -> Result<(), String> {
     let ws = TempWorkspace::new("sdd-cap6-release")?;
     let ready = ws.json("release-check", &[], 0)?;
-    if summary_field(&ready, "readiness").and_then(JsonValue::as_str) != Some("READY") {
-        return Err(format!("全 PASS 矩阵应返回 READY，实际={ready:?}"));
-    }
+    expect_release_contract(&ready, "READY", false, 30, 0, 0)?;
     if !finding_codes(&ready)?.is_empty() {
         return Err(format!("全 PASS 发布预检 findings 应为空，实际={ready:?}"));
     }
 
     ws.write_contract("acceptance-matrix.json", &build_matrix("BLOCKED"))?;
     let blocked = ws.json("release-check", &[], 1)?;
-    expect_str(&blocked, "status", "NOT_READY")?;
+    expect_release_contract(&blocked, "NOT_READY", false, 30, 0, 0)?;
     expect_finding(&blocked, "GUDS.RELEASE.NOT_READY")
 }
 
@@ -351,7 +350,7 @@ fn sdd_reg_release_check_advisory_honest_unknown_id_and_top_status() -> Result<(
     let ws = TempWorkspace::new("sdd-reg-release-honest")?;
     ws.write_contract("acceptance-matrix.json", &build_matrix("NOT_RUN"))?;
     let adv = ws.json("release-check", &["--advisory"], 0)?;
-    expect_str(&adv, "status", "NOT_READY")?;
+    expect_release_contract(&adv, "NOT_READY", true, 30, 0, 0)?;
     expect_finding(&adv, "GUDS.RELEASE.NOT_READY")?;
 
     let with_extra = build_matrix("PASS").replacen(
@@ -361,14 +360,14 @@ fn sdd_reg_release_check_advisory_honest_unknown_id_and_top_status() -> Result<(
     );
     ws.write_contract("acceptance-matrix.json", &with_extra)?;
     let extra_doc = ws.json("release-check", &[], 1)?;
-    expect_str(&extra_doc, "status", "NOT_READY")?;
+    expect_release_contract(&extra_doc, "NOT_READY", false, 31, 0, 0)?;
     expect_finding(&extra_doc, "GUDS.MATRIX.UNKNOWN_ID")?;
 
     let top_draft =
         build_matrix("PASS").replacen(r#""status":"READY""#, r#""status":"IN_PROGRESS""#, 1);
     ws.write_contract("acceptance-matrix.json", &top_draft)?;
     let top_doc = ws.json("release-check", &[], 1)?;
-    expect_str(&top_doc, "status", "NOT_READY")?;
+    expect_release_contract(&top_doc, "NOT_READY", false, 30, 0, 0)?;
     expect_finding(&top_doc, "GUDS.RELEASE.NOT_READY")
 }
 
@@ -437,4 +436,89 @@ fn sdd_reg_impact_data_domain_lock_fail_closed_and_codepoint_order() -> Result<(
         expect_array_contains(&fb, "unknown_files", unknown)?;
     }
     Ok(())
+}
+
+/// 回归 6（R4 对抗）：拦截 `/pull/` 伴随 `/issues/` 绕过与小写 `blocked_pending`，校验重复/缺失摘要计数，并验证 `sha256:` 契约摘要精确匹配。
+#[test]
+fn sdd_reg_r4_release_pull_bypass_lowercase_blocked_and_sha256_digest() -> Result<(), String> {
+    let ws = TempWorkspace::new("sdd-reg-r4-release-ev")?;
+
+    let pull_bypass = build_matrix("PASS").replacen(
+        r#""status":"READY""#,
+        r#""status":"READY","note":"see https://github.com/ZoneCNH/workspace/pull/42 (not /issues/x)""#,
+        1,
+    );
+    ws.write_contract("acceptance-matrix.json", &pull_bypass)?;
+    let pull_doc = ws.json("release-check", &[], 1)?;
+    expect_release_contract(&pull_doc, "NOT_READY", false, 30, 0, 0)?;
+    expect_finding(&pull_doc, "GUDS.HYGIENE.ISSUE_REF")?;
+
+    let lower_blocked = build_matrix("PASS").replacen(
+        r#""status":"READY""#,
+        r#""status":"READY","real_consumer_slice":"blocked_pending""#,
+        1,
+    );
+    ws.write_contract("acceptance-matrix.json", &lower_blocked)?;
+    let blocked_doc = ws.json("release-check", &[], 1)?;
+    expect_release_contract(&blocked_doc, "NOT_READY", false, 30, 0, 0)?;
+    expect_finding(&blocked_doc, "GUDS.RELEASE.NOT_READY")?;
+
+    let dup_matrix = build_matrix("PASS").replacen(r#""id":"AC-020""#, r#""id":"AC-001""#, 1);
+    ws.write_contract("acceptance-matrix.json", &dup_matrix)?;
+    let dup_doc = ws.json("release-check", &[], 1)?;
+    expect_release_contract(&dup_doc, "NOT_READY", false, 30, 1, 1)?;
+    expect_finding(&dup_doc, "GUDS.MATRIX.DUPLICATE_ID")?;
+    expect_finding(&dup_doc, "GUDS.MATRIX.MISSING_ID")?;
+
+    let digest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    ws.write_contract(
+        "projection-manifest.json",
+        &format!(
+            "{{\"schema_version\":1,\"source_contract_digest\":\"{digest}\",\"projections\":[]}}"
+        ),
+    )?;
+    let make_ev = |cd: &str| {
+        format!(
+            "{{\"schema\":\"ci-check-evidence/v1\",\"check_id\":\"guds-contracts-check\",\"result\":\"PASS\",\"exit_code\":0,\"commit_sha\":\"{VALID_COMMIT_SHA}\",\"started_at\":\"2026-12-08T00:00:00Z\",\"finished_at\":\"2026-12-08T00:00:02Z\",\"expires_at\":\"2099-12-31T23:59:59Z\",\"summary\":{{\"guds_freshness_status\":\"FRESH\",\"valid_until\":\"2099-12-31T23:59:59Z\",\"contract_digest\":\"{cd}\"}}}}"
+        )
+    };
+    let ok_path = ws.write_rel("ev-sha256-ok.json", &make_ev(&format!("sha256:{digest}")))?;
+    let ok_doc = ws.json(
+        "validate",
+        &[
+            "--checks",
+            "evidence",
+            "--require-evidence",
+            "--evidence-file",
+            &ok_path,
+            "--now",
+            "2026-12-10T00:00:00Z",
+        ],
+        0,
+    )?;
+    expect_str(&ok_doc, "status", "PASS")?;
+    if !finding_codes(&ok_doc)?.is_empty() {
+        return Err(format!(
+            "带 sha256: 前缀的匹配摘要不应误报 STALE，实际={ok_doc:?}"
+        ));
+    }
+
+    let bad_path = ws.write_rel(
+        "ev-sha256-mismatch.json",
+        &make_ev("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    )?;
+    let bad_doc = ws.json(
+        "validate",
+        &[
+            "--checks",
+            "evidence",
+            "--require-evidence",
+            "--evidence-file",
+            &bad_path,
+            "--now",
+            "2026-12-10T00:00:00Z",
+        ],
+        1,
+    )?;
+    expect_finding(&bad_doc, "GUDS.EVIDENCE.STALE")
 }
