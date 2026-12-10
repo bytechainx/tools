@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `tests/common/mod.rs` 共享工作区基座、`guds_validator::json::JsonValue` 与 `std::fs`
-// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 7 项规范/对抗回归的 SDD 规格不变量测试套件
+// [OUTPUT]: 提供覆盖 GUDS v1.0.0 6 大核心能力域、4 类必拒反例与 8 项规范/对抗回归的 SDD 规格不变量测试套件
 // [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 SDD 规格验证测试，锁定需求规格与实现行为同构
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -557,4 +557,122 @@ fn sdd_reg_impact_no_short_circuit_non_object_roster_and_control_plane_rule() ->
         expect_tool_error_envelope(&err_doc, Some("impact"))?;
     }
     Ok(())
+}
+
+/// 回归 8（Iter 4 对齐）：锁定内联表尾随逗号、`workspace` 非法模式、非对象矩阵 exit 2、AC-17 追加 `NOT_READY`、STALE+FAIL 去重与 `impact` 边角路径语义。
+#[test]
+fn sdd_reg_iter4_parity_cargo_release_evidence_and_impact() -> Result<(), String> {
+    let ws = TempWorkspace::new("sdd-reg-iter4-parity")?;
+
+    // 1. Cargo 内联表尾随逗号与 [workspace].members/exclude 非法模式（./、尾 /、中间段 *）均返回 exit 2。
+    let bad_manifests = [
+        "[package]\nname = \"kernel\"\n[dependencies]\ndecimalx = { path = \"../decimalx\", }\n",
+        "[workspace]\nmembers = [\"./crates/sub\"]\n",
+        "[workspace]\nmembers = [\"crates/sub/\"]\n",
+        "[workspace]\nmembers = [\"crates/*/sub\"]\n",
+        "[workspace]\nmembers = [\"crates/sub\"]\nexclude = [\"./crates/sub\"]\n",
+        "[workspace]\nmembers = [\"crates/sub\"]\nexclude = [\"crates/sub/\"]\n",
+        "[workspace]\nmembers = [\"crates/sub\"]\nexclude = [\"crates/*/sub\"]\n",
+    ];
+    for body in bad_manifests {
+        ws.write_rel("type/kernel/Cargo.toml", body)?;
+        let err_doc = ws.json("validate", &["--checks", "dependencies", "--scan-cargo"], 2)?;
+        expect_tool_error_envelope(&err_doc, Some("validate"))?;
+    }
+
+    // 2. release-check 非对象矩阵返回 exit 2；全 PASS 命中 AC-17 同步追加 GUDS.RELEASE.NOT_READY。
+    ws.write_contract("acceptance-matrix.json", "[]")?;
+    let non_obj = ws.json("release-check", &[], 2)?;
+    expect_tool_error_envelope(&non_obj, Some("release-check"))?;
+
+    let ac17_only = build_matrix("PASS").replacen(
+        r#""status":"READY""#,
+        r#""status":"READY","note":"see https://github.com/ZoneCNH/workspace/issues/77""#,
+        1,
+    );
+    ws.write_contract("acceptance-matrix.json", &ac17_only)?;
+    let rel_doc = ws.json("release-check", &[], 1)?;
+    expect_release_contract(&rel_doc, "NOT_READY", false, 30, 0, 0)?;
+    expect_finding(&rel_doc, "GUDS.HYGIENE.ISSUE_REF")?;
+    expect_finding(&rel_doc, "GUDS.RELEASE.NOT_READY")?;
+
+    // 3. evidence STALE+FAIL 仅报 STALE 不重复追加 INVALID；非 STALE 的 FAIL 仍报 INVALID。
+    let stale_fail_p = ws.write_rel(
+        "ev-stale-fail.json",
+        &build_evidence("FAIL", 1, "2099-12-31T23:59:59Z", "STALE"),
+    )?;
+    let stale_doc = ws.json(
+        "validate",
+        &[
+            "--checks",
+            "evidence",
+            "--require-evidence",
+            "--evidence-file",
+            &stale_fail_p,
+            "--now",
+            "2026-12-10T00:00:00Z",
+        ],
+        1,
+    )?;
+    expect_finding(&stale_doc, "GUDS.EVIDENCE.STALE")?;
+    if finding_codes(&stale_doc)?
+        .iter()
+        .any(|c| c == "GUDS.EVIDENCE.INVALID")
+    {
+        return Err(format!(
+            "STALE+FAIL 不得重复追加 GUDS.EVIDENCE.INVALID：{stale_doc:?}"
+        ));
+    }
+    let fresh_fail_p = ws.write_rel(
+        "ev-fresh-fail.json",
+        &build_evidence("FAIL", 1, "2099-12-31T23:59:59Z", "FRESH"),
+    )?;
+    let fresh_fail_doc = ws.json(
+        "validate",
+        &[
+            "--checks",
+            "evidence",
+            "--require-evidence",
+            "--evidence-file",
+            &fresh_fail_p,
+            "--now",
+            "2026-12-10T00:00:00Z",
+        ],
+        1,
+    )?;
+    expect_finding(&fresh_fail_doc, "GUDS.EVIDENCE.INVALID")?;
+
+    // 4. impact 边角：040- 嵌套回退、尾 / 与控制字符、./a/../b 原样保留、macro_data 两段登记。
+    for bad_path in [
+        "specs/features/040-foo/bar/contracts/edge-roster.json",
+        "type/kernel/",
+        "type/kernel/src/\tlib.rs",
+        "./a/../b",
+    ] {
+        let fb = ws.json("impact", &["--files", bad_path], 0)?;
+        if summary_field(&fb, "fallback_full").and_then(JsonValue::as_bool) != Some(true) {
+            return Err(format!("{bad_path:?} 必须触发 fallback_full=true: {fb:?}"));
+        }
+        expect_array_contains(&fb, "unknown_files", bad_path)?;
+    }
+    let ok_040 = ws.json(
+        "impact",
+        &[
+            "--files",
+            "specs/features/040-demo/contracts/edge-roster.json",
+        ],
+        0,
+    )?;
+    if summary_field(&ok_040, "fallback_full").and_then(JsonValue::as_bool) != Some(false) {
+        return Err(format!("合法单段 040- 路径不应全量回退: {ok_040:?}"));
+    }
+    ws.write_rel(
+        "crates.lock.json",
+        &build_crates_lock(&[("macro_data", "macro_data")]),
+    )?;
+    let md_ok = ws.json("impact", &["--files", "macro_data/Cargo.toml"], 0)?;
+    if summary_field(&md_ok, "fallback_full").and_then(JsonValue::as_bool) != Some(false) {
+        return Err(format!("已登记两段 macro_data 不应全量回退: {md_ok:?}"));
+    }
+    expect_array_contains(&md_ok, "affected_subrepos", "macro_data")
 }

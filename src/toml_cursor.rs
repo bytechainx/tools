@@ -1,6 +1,6 @@
 // [INPUT]: 接收 TOML UTF-8 源码切片，依赖 `crate::cargo_toml::TVal` 与 `crate::error::ToolError`。
 // [OUTPUT]: 导出 `MAX_NESTING_DEPTH`、`toml_parse_err`、`HeaderKind`、`TomlSchema`、`Cursor` 及返回 `Result<_, ToolError>` 的纯迭代 TOML 词法、值解析、表数组隔离、内联表不可变性与标准表/键唯一性校验方法。
-// [POS]: `guds-validator` 的 TOML 词法与结构唯一性校验底层，仅由 `crate::cargo_toml` 消费，强制 64 层累计嵌套上限、内联表禁换行/注释与封口、多行键拒止、标准表重复键/重开拦截与 UTF-8 转义边界 fail-closed 安全。
+// [POS]: `guds-validator` 的 TOML 词法与结构唯一性校验底层，仅由 `crate::cargo_toml` 消费，强制 64 层累计嵌套上限、内联表禁换行/注释/尾随逗号与封口、多行键拒止、标准表重复键/重开拦截与 UTF-8 转义边界 fail-closed 安全。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 //! Cargo.toml 词法游标与字符串转义解码子模块。
@@ -212,6 +212,7 @@ enum Frame {
     Inline {
         map: BTreeMap<String, TVal>,
         keys: Vec<String>,
+        seen_comma: bool,
     },
 }
 
@@ -390,13 +391,18 @@ impl<'a> Cursor<'a> {
             return Err(toml_parse_err("Cargo.toml 数组或内联表未闭合"));
         }
         if is_array {
-            return if self.eat(b']') {
-                Ok(Some(pop_frame(stack)?))
-            } else {
-                Ok(None)
-            };
+            return self.eat(b']').then(|| pop_frame(stack)).transpose();
         }
         if self.eat(b'}') {
+            if matches!(
+                stack.last(),
+                Some(Frame::Inline {
+                    seen_comma: true,
+                    ..
+                })
+            ) {
+                return Err(toml_parse_err("内联表不允许尾随逗号"));
+            }
             return Ok(Some(pop_frame(stack)?));
         }
         let entry_keys = self.read_keys()?;
@@ -413,8 +419,12 @@ impl<'a> Cursor<'a> {
             )));
         }
         self.skip_hws();
-        if let Some(Frame::Inline { keys, .. }) = stack.last_mut() {
+        if let Some(Frame::Inline {
+            keys, seen_comma, ..
+        }) = stack.last_mut()
+        {
             *keys = entry_keys;
+            *seen_comma = false;
         }
         Ok(None)
     }
@@ -442,6 +452,7 @@ impl<'a> Cursor<'a> {
                 Frame::Inline {
                     map: BTreeMap::new(),
                     keys: Vec::new(),
+                    seen_comma: false,
                 },
             ),
             Some(b'"' | b'\'') => Ok(Some(TVal::Str(self.read_str()?))),
@@ -470,7 +481,7 @@ impl<'a> Cursor<'a> {
                 items.push(val);
                 (true, b']', "Cargo.toml 数组元素后缺少 ',' 或未闭合 ']'")
             }
-            Frame::Inline { map, keys } => {
+            Frame::Inline { map, keys, .. } => {
                 let entry_keys = std::mem::take(keys);
                 insert_dotted(map, &entry_keys, val)?;
                 (false, b'}', "Cargo.toml 内联表条目后缺少 ',' 或未闭合 '}'")
@@ -478,6 +489,9 @@ impl<'a> Cursor<'a> {
         };
         self.skip_container_ws(is_array);
         if self.eat(b',') {
+            if let Some(Frame::Inline { seen_comma, .. }) = stack.last_mut() {
+                *seen_comma = true;
+            }
             Ok(None)
         } else if self.eat(close_ch) {
             Ok(Some(pop_frame(stack)?))

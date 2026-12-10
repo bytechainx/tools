@@ -28,7 +28,7 @@ const REQUIRED_MATRIX_COUNT: usize = 30;
 ///
 /// # Errors
 ///
-/// 当 `acceptance-matrix.json` 缺失、为符号链接或 JSON 非法时返回 `ToolError`。
+/// 当 `acceptance-matrix.json` 缺失、为符号链接、JSON 非法或根节点非 JSON 对象时返回 `ToolError`。
 pub fn check_release_readiness(
     root: &Path,
     contracts_dir: &Path,
@@ -37,6 +37,12 @@ pub fn check_release_readiness(
     let matrix_path = contracts_dir.join("acceptance-matrix.json");
     let matrix_rel = rel(root, &matrix_path);
     let matrix_doc = crate::read_json_file(&matrix_path)?;
+    if matrix_doc.as_object().is_none() {
+        return Err(ToolError::Parse {
+            path: matrix_rel,
+            detail: String::from("acceptance-matrix.json 必须为 JSON 对象"),
+        });
+    }
 
     let mut findings = Vec::new();
     // 规则 1：schema_version != 1
@@ -107,6 +113,15 @@ pub fn check_release_readiness(
 
     // 规则 5：任意 PASS 条目缺少非空 evidence_refs 或非空字符串 approval_ref -> $.items[<id>]
     check_pass_items_evidence(&items, &matrix_rel, &mut findings);
+    if !findings.is_empty() && !findings.iter().any(|f| f.code == "GUDS.RELEASE.NOT_READY") {
+        let count = findings.len();
+        findings.push(Finding::new(
+            "GUDS.RELEASE.NOT_READY",
+            &matrix_rel,
+            "$",
+            format!("发布未就绪：验收矩阵存在 {count} 项结构或卫生违规"),
+        ));
+    }
 
     let readiness = if findings.is_empty() {
         "READY"
@@ -346,6 +361,31 @@ mod tests {
             || !f2.iter().any(|x| x.code == "GUDS.HYGIENE.IGNORED_PATH")
         {
             return Err(format!("须检出 AC-17 /pull/ URL 与 .local 违规：{f2:?}"));
+        }
+        std::fs::write(
+            &matrix,
+            build(
+                r#""schema_version":1,"status":"READY","note":"see https://github.com/ZoneCNH/workspace/issues/7","#,
+                r#","evidence_refs":["ev:1"],"approval_ref":"DDR-057""#,
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let (st3, f3, _) =
+            check_release_readiness(&guard.0, &guard.0, false).map_err(|e| e.to_string())?;
+        if st3 != "NOT_READY"
+            || !f3.iter().any(|x| x.code == "GUDS.HYGIENE.ISSUE_REF")
+            || !f3.iter().any(|x| x.code == "GUDS.RELEASE.NOT_READY")
+        {
+            return Err(format!(
+                "全 PASS 命中 AC-17 须同时追加 GUDS.RELEASE.NOT_READY：{st3} / {f3:?}"
+            ));
+        }
+        std::fs::write(&matrix, "[]").map_err(|e| e.to_string())?;
+        if !matches!(
+            check_release_readiness(&guard.0, &guard.0, false),
+            Err(crate::error::ToolError::Parse { .. })
+        ) {
+            return Err(String::from("非对象验收矩阵必须返回 ToolError::Parse"));
         }
         Ok(())
     }

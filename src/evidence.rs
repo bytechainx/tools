@@ -196,10 +196,23 @@ fn validate_evidence_receipt(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mu
         ctx.invalid(findings, "", "证据回执根节点必须为 JSON 对象");
         return;
     }
+    let start_len = findings.len();
     validate_core_fields(doc, ctx, findings);
     let finished_ns = validate_time_bounds(doc, ctx, findings);
     let (result_str, exit_code) = validate_result_and_exit(doc, ctx, findings);
     validate_freshness_and_expiry(doc, ctx, result_str, exit_code, finished_ns, findings);
+    if ctx.mode == ReceiptMode::EnforceGate {
+        let marked_stale = findings
+            .iter()
+            .skip(start_len)
+            .any(|f| f.code == CODE_STALE);
+        if let Some(res @ ("NOT_APPLICABLE" | "FAIL" | "BLOCKED" | "INCONCLUSIVE")) = result_str {
+            if res != "FAIL" || !marked_stale {
+                let msg = format!("实盘门禁仅允许 result=PASS 且 exit_code=0 放行，拒绝裁定：{res}（exit_code={exit_code:?}）");
+                ctx.invalid(findings, "result", msg);
+            }
+        }
+    }
 }
 
 fn validate_core_fields(doc: &JsonValue, ctx: ReceiptCtx<'_>, findings: &mut Vec<Finding>) {
@@ -314,12 +327,6 @@ fn validate_result_and_exit<'a>(
     if result_str == Some("PASS") && exit_code != Some(0) {
         let msg = format!("证据声明 result 为 PASS，但 exit_code 不是 0（实际：{exit_code:?}）");
         ctx.invalid(findings, "exit_code", msg);
-    }
-    if ctx.mode == ReceiptMode::EnforceGate {
-        if let Some(res @ ("NOT_APPLICABLE" | "FAIL" | "BLOCKED" | "INCONCLUSIVE")) = result_str {
-            let msg = format!("实盘门禁仅允许 result=PASS 且 exit_code=0 放行，拒绝裁定：{res}（exit_code={exit_code:?}）");
-            ctx.invalid(findings, "result", msg);
-        }
     }
     (result_str, exit_code)
 }
@@ -619,8 +626,19 @@ mod tests {
         );
         assert!(
             stale.iter().any(|f| f.code == CODE_STALE)
-                && stale.iter().any(|f| f.code == CODE_INVALID),
-            "STALE/FAIL 须同时命中 STALE 与 INVALID"
+                && !stale.iter().any(|f| f.code == CODE_INVALID),
+            "STALE/FAIL 仅命中 STALE 且不重复追加 INVALID，实际={stale:?}"
+        );
+        let fresh_fail = eval_gate(
+            &mk(&format!(
+                r#""commit_sha":"{SHA}","result":"FAIL","exit_code":1,"started_at":"2026-12-08T00:00:00Z","finished_at":"2026-12-08T00:00:02Z","expires_at":"2099-01-01T00:00:00Z","summary":{{"guds_freshness_status":"FRESH","valid_until":"2099-01-01T00:00:00Z"}}"#
+            )),
+            None,
+        );
+        assert!(
+            fresh_fail.iter().any(|f| f.code == CODE_INVALID)
+                && !fresh_fail.iter().any(|f| f.code == CODE_STALE),
+            "非 STALE 的 FAIL 仍须报 INVALID，实际={fresh_fail:?}"
         );
 
         for (body, digest, code, reason) in [

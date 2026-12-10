@@ -192,7 +192,7 @@ fn build_impact_summary(
     ]))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathSafety {
     Safe,
     Unsafe,
@@ -249,9 +249,7 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
             return;
         }
     }
-    if (file.starts_with("specs/features/040-") && file.ends_with("/contracts/edge-roster.json"))
-        || file.starts_with("specs/features/008-")
-    {
+    if is_feature_040_edge_roster(file) || is_feature_008_path(file) {
         state.hit(
             "dependency-edge-roster",
             &["dependencies", "ownership"],
@@ -313,6 +311,19 @@ fn apply_path_rule(state: &mut ImpactState<'_>, file: &str) {
     }
 }
 
+/// 判断路径是否严格匹配单段 `specs/features/040-<slug>/contracts/edge-roster.json`。
+fn is_feature_040_edge_roster(file: &str) -> bool {
+    file.strip_prefix("specs/features/040-")
+        .and_then(|s| s.strip_suffix("/contracts/edge-roster.json"))
+        .is_some_and(|mid| !mid.is_empty() && !mid.contains('/'))
+}
+
+/// 判断路径是否严格匹配 `specs/features/008-<slug>[/...]`。
+fn is_feature_008_path(file: &str) -> bool {
+    file.strip_prefix("specs/features/008-")
+        .is_some_and(|rest| rest.bytes().next().is_some_and(|b| b != b'/'))
+}
+
 /// 判断路径是否命中触发全量回退的工作区锁文件、CI 或校验脚本规则。
 fn is_full_fallback_governance_path(file: &str) -> bool {
     matches!(
@@ -357,12 +368,9 @@ fn extract_data_domain_subrepo<'a>(
         "market_data.rs" | "macro_data.rs" if !second.is_empty() => {
             known_lock_repos.get(top).map(String::as_str)
         }
-        "market_data" if has_third && is_safe_repo_name(second) => known_lock_repos
-            .get(&format!("market_data/{second}"))
-            .map(String::as_str),
-        "market_data" if !has_third => known_lock_repos.get("market_data").map(String::as_str),
-        "macro_data" if has_third && is_safe_repo_name(second) => known_lock_repos
-            .get(&format!("macro_data/{second}"))
+        "market_data" | "macro_data" if !has_third => known_lock_repos.get(top).map(String::as_str),
+        "market_data" | "macro_data" if is_safe_repo_name(second) => known_lock_repos
+            .get(&format!("{top}/{second}"))
             .map(String::as_str),
         _ => None,
     }
@@ -375,32 +383,34 @@ fn is_safe_repo_name(seg: &str) -> bool {
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// 归一化候选变更路径并判定安全性：任何绝对路径、驱动器前缀、`..` 或空段均标为 `PathSafety::Unsafe`。
+/// 归一化候选变更路径并判定安全性：拒绝尾 `/`、ASCII 控制字符（含 `\t`）、绝对路径、
+/// 驱动器前缀、`..` 或空段；不安全路径保留原始 POSIX 文本并标为 `PathSafety::Unsafe`。
 fn normalize_candidate_path(raw: &str) -> Option<(String, PathSafety)> {
-    let trimmed = raw.trim_end_matches(['\r', '\n']).trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return None;
     }
-    let posix = trimmed.replace('\\', "/");
-    let has_control = posix.chars().any(char::is_control);
+    let has_control = raw.as_bytes().iter().any(u8::is_ascii_control);
+    let posix = raw.replace('\\', "/");
     let is_abs = posix.starts_with('/') || has_windows_drive_prefix(&posix);
-    let mut stripped = posix.as_str();
-    while let Some(rest) = stripped.strip_prefix("./") {
-        stripped = rest;
-    }
-    if stripped.len() > 1 && stripped.ends_with('/') {
-        stripped = stripped.trim_end_matches('/');
-    }
+    let has_trailing_slash = posix.ends_with('/');
+    let stripped = if is_abs {
+        posix.as_str()
+    } else {
+        let mut cur = posix.as_str();
+        while let Some(rest) = cur.strip_prefix("./") {
+            cur = rest;
+        }
+        cur
+    };
     let has_bad_seg = stripped.is_empty()
         || stripped
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..");
-    let safety = if has_control || is_abs || has_bad_seg {
-        PathSafety::Unsafe
+    if has_control || is_abs || has_trailing_slash || has_bad_seg {
+        Some((posix, PathSafety::Unsafe))
     } else {
-        PathSafety::Safe
-    };
-    Some((stripped.to_string(), safety))
+        Some((stripped.to_string(), PathSafety::Safe))
+    }
 }
 
 fn insert_all(target: &mut BTreeSet<String>, items: &[&str]) {
@@ -417,8 +427,13 @@ mod tests {
     fn traversal_absolute_and_unknown_subrepo_trigger_fail_closed() {
         for path in [
             "changelogs/../crates.lock.json",
+            "./a/../b",
             "/type/kernel/src/lib.rs",
             "type//kernel/src/lib.rs",
+            "type/kernel/",
+            "type/kernel/src/lib.rs\t",
+            "type/kernel/src/\x7flib.rs",
+            "specs/features/040-foo/bar/contracts/edge-roster.json",
             "type/nonexistent_crate/src/lib.rs",
             "infra/ghost_infra/Cargo.toml",
             "untracked/mystery.txt",
@@ -481,6 +496,25 @@ mod tests {
             extract_data_domain_subrepo("market_data/binance.rs/src/lib.rs", &BTreeMap::new()),
             None,
             "缺锁须 fail-closed"
+        );
+        let macro_root = BTreeMap::from([(String::from("macro_data"), String::from("macro_data"))]);
+        assert_eq!(
+            extract_data_domain_subrepo("macro_data/Cargo.toml", &macro_root),
+            Some("macro_data"),
+            "已登记两段 macro_data 仓须正常命中"
+        );
+        assert_eq!(
+            normalize_candidate_path("./a/../b"),
+            Some((String::from("./a/../b"), PathSafety::Unsafe)),
+            "不安全路径须保留原始 ./ 前缀"
+        );
+        assert!(
+            is_feature_040_edge_roster("specs/features/040-demo/contracts/edge-roster.json")
+                && !is_feature_040_edge_roster("specs/features/040-/contracts/edge-roster.json")
+                && !is_feature_040_edge_roster(
+                    "specs/features/040-foo/bar/contracts/edge-roster.json"
+                ),
+            "040- 路径匹配须为严格单段"
         );
     }
 

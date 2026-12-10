@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 `guds_validator::json::{parse_json, to_json_pretty, to_json_string, JsonValue}`、`guds_validator::deps::{detect_cycles, parse_cargo_deps, parse_cargo_deps_strict}` 与 `guds_validator::error::ToolError`
-// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键、重开表头、内联表不可变、禁换行/注释、64/65 层深度边界、多行键拒止与表数组子表隔离）的 TDD 核心契约边界测试套件
+// [OUTPUT]: 提供覆盖严格 JSON 解析/序列化、显式栈 Johnson 判环与 `Cargo.toml` 依赖扫描（含标准表/内联表重复键、重开表头、内联表不可变、禁换行/注释/尾随逗号、64/65 层深度边界、多行键拒止与表数组子表隔离）的 TDD 核心契约边界测试套件
 // [POS]: `tests/` 下对应 `rust-v2.1.yml` `SCORED` 规范的 TDD 单元契约集成测试，确保核心纯函数不变量零回归
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -449,6 +449,47 @@ fn tdd_parse_cargo_deps_inline_depth_boundary_64_pass_65_reject() -> Result<(), 
                 "{label} 必须返回 Err(ToolError::Parse)（深度=65），实际={res:?}"
             ));
         }
+    }
+    Ok(())
+}
+
+/// 12. `parse_cargo_deps_strict` 严格按 TOML 1.0 拒止内联表尾随逗号，并继续放行空内联表与数组尾随逗号。
+#[test]
+fn tdd_parse_cargo_deps_rejects_inline_table_trailing_comma() -> Result<(), String> {
+    let invalid_cases = [
+        (
+            "单条目内联表尾随逗号",
+            "[dependencies]\ndecimalx = { path = \"../decimalx\", }\n",
+        ),
+        (
+            "多条目内联表尾随逗号",
+            "[dependencies]\ndec_alias = { package = \"decimalx\", path = \"../decimalx\", }\n",
+        ),
+        (
+            "嵌套内层内联表尾随逗号",
+            "[package]\nname = \"k\"\nk = { a = { b = \"1\", } }\n",
+        ),
+        (
+            "嵌套外层内联表尾随逗号",
+            "[package]\nname = \"k\"\nk = { a = { b = \"1\" }, }\n",
+        ),
+    ];
+    for (label, raw) in invalid_cases {
+        let res = parse_cargo_deps_strict(raw);
+        if !matches!(res, Err(ToolError::Parse { ref detail, .. }) if detail.contains("尾随逗号"))
+        {
+            return Err(format!("{label} 必须返回尾随逗号 Parse 错误，实际={res:?}"));
+        }
+    }
+    let legal = concat!(
+        "[package]\nname = \"k\"\nempty = {}\n",
+        "[workspace]\nmembers = [\"crates/a\",]\n",
+        "[dependencies]\nkernel = { path = \"../kernel\" }\n",
+    );
+    let ok_deps =
+        parse_cargo_deps_strict(legal).map_err(|e| format!("空内联表与数组尾逗号应通过: {e}"))?;
+    if ok_deps != vec!["kernel"] {
+        return Err(format!("合法清单依赖提取异常，实际={ok_deps:?}"));
     }
     Ok(())
 }

@@ -414,6 +414,37 @@ pub(crate) fn resolve_cargo_rel_no_symlink(
     }
 }
 
+/// 校验 `[workspace].members` 与 `[workspace].exclude` 的相对路径模式（与 JS 语义对齐）。
+/// 禁止空路径、控制字符、前导 `./`、尾 `/`、空段/`.`/`..`、`?`/`[`/`]`、`**` 及非末段 `*`。
+fn validate_workspace_pattern(repo: &str, raw: &str) -> Result<Vec<String>, ToolError> {
+    let t = raw.trim();
+    if t == "." {
+        return Ok(Vec::new());
+    }
+    if t.is_empty()
+        || t.starts_with("./")
+        || t.ends_with('/')
+        || t.contains("**")
+        || t.contains(['?', '[', ']'])
+        || t.as_bytes().iter().any(u8::is_ascii_control)
+        || t.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(ToolError::InvalidArg(format!(
+            "仓库 {repo} 的 [workspace] 路径非法或含不支持的通配元字符：{raw}"
+        )));
+    }
+    let segs = validate_rel_segments(repo, t, RelPathKind::WorkspaceMember)?;
+    if segs
+        .split_last()
+        .is_some_and(|(_, prefix)| prefix.iter().any(|s| s.contains('*')))
+    {
+        return Err(ToolError::InvalidArg(format!(
+            "仓库 {repo} 的 [workspace] 路径仅允许末段包含 '*' 通配：{raw}"
+        )));
+    }
+    Ok(segs)
+}
+
 pub(crate) fn expand_workspace_members(
     root: &Path,
     repo: &str,
@@ -423,19 +454,14 @@ pub(crate) fn expand_workspace_members(
 ) -> Result<Vec<String>, ToolError> {
     let mut exclude_patterns = Vec::new();
     for raw_ex in exclude {
-        let segs = validate_rel_segments(repo, raw_ex, RelPathKind::WorkspaceMember)?;
+        let segs = validate_workspace_pattern(repo, raw_ex)?;
         if !segs.is_empty() {
             exclude_patterns.push(segs);
         }
     }
     let mut expanded = BTreeSet::new();
     for raw in members {
-        let segs = validate_rel_segments(repo, raw, RelPathKind::WorkspaceMember)?;
-        if segs.iter().any(|s| s.contains(['?', '[', ']'])) {
-            return Err(ToolError::InvalidArg(format!(
-                "仓库 {repo} 的 [workspace].members 包含不支持的通配元字符：{raw}"
-            )));
-        }
+        let segs = validate_workspace_pattern(repo, raw)?;
         if segs.is_empty() {
             continue;
         }
@@ -721,13 +747,23 @@ mod tests {
             run(&["crates/foo*"], &[]).map_err(|e| e.to_string())?,
             run(&["crates/sub"], &["crates"]).map_err(|e| e.to_string())?,
         );
-        let (bad_q, bad_br) = (run(&["crates/foo?"], &[]), run(&["crates/[a]"], &[]));
+        let bad_ok = [
+            "crates/foo?",
+            "crates/[a]",
+            "./crates/sub",
+            "crates/sub/",
+            "crates/*/sub",
+        ]
+        .iter()
+        .all(|&p| {
+            matches!(run(&[p], &[]), Err(ToolError::InvalidArg(_)))
+                && matches!(run(&["crates/sub"], &[p]), Err(ToolError::InvalidArg(_)))
+        });
         let _ = fs::remove_dir_all(&root);
         if kept != vec!["repo/crates/sub"]
             || foo_hit != vec!["repo/crates/foo"]
             || !lit_ex.is_empty()
-            || !matches!(bad_q, Err(ToolError::InvalidArg(_)))
-            || !matches!(bad_br, Err(ToolError::InvalidArg(_)))
+            || !bad_ok
         {
             return Err(format!(
                 "成员展开或排除异常：{kept:?} / {foo_hit:?} / {lit_ex:?}"
