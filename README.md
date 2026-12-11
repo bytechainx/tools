@@ -6,7 +6,7 @@ BytechainX 工程与治理 CLI 工具集 Monorepo（GitHub 权威仓：`https://
 
 | 路径 | Crate / CLI | 定位 | 详情 |
 | --- | --- | --- | --- |
-| `tools/guds-validator/` | `guds-validator` | GUDS v1.0.0 独立离线 Rust 治理校验器与变更影响分析 CLI（纯 `std` 零外部依赖，MSRV 1.74） | [tools/guds-validator/README.md](tools/guds-validator/README.md) |
+| `guds-validator/` | `guds-validator` | GUDS v1.0.0 独立离线 Rust 治理校验器与变更影响分析 CLI（纯 `std` 零外部依赖，MSRV 1.74） | [guds-validator/README.md](guds-validator/README.md) |
 
 ## 快速构建与验证
 

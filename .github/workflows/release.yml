@@ -73,7 +73,7 @@ jobs:
                 exit 0
               }
               END { if (!found) exit 1 }
-            ' tools/guds-validator/Cargo.toml
+            ' guds-validator/Cargo.toml
           )"
           validate_semver "Cargo.toml [package].version" "${cargo_version}"
 
@@ -161,7 +161,7 @@ jobs:
           if [[ -n "${RUNNER_CMD}" ]]; then
             pkg_args+=(--runner "${RUNNER_CMD}")
           fi
-          bash tools/guds-validator/scripts/package-release.sh "${pkg_args[@]}"
+          bash guds-validator/scripts/package-release.sh "${pkg_args[@]}"
 
       - name: Upload target bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

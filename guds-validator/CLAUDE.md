@@ -1,6 +1,6 @@
-module: tools/guds-validator/
+module: guds-validator/
 level: L2
-parent: ../../CLAUDE.md
+parent: ../CLAUDE.md
 members:
   Cargo.toml: Crate 清单、MSRV 1.74 与组织 P0 Rust/Clippy lint 基线
   clippy.toml: Crate 打包随附 Clippy 静态检查配置
