@@ -73,7 +73,7 @@ jobs:
                 exit 0
               }
               END { if (!found) exit 1 }
-            ' Cargo.toml
+            ' tools/guds-validator/Cargo.toml
           )"
           validate_semver "Cargo.toml [package].version" "${cargo_version}"
 
@@ -140,7 +140,7 @@ jobs:
           set -euo pipefail
           rustc --version
           cargo --version
-          cargo build --locked --release --target "${TARGET}"
+          cargo build --locked --release -p guds-validator --target "${TARGET}"
 
       - name: Package and verify release tarball
         shell: bash
@@ -161,7 +161,7 @@ jobs:
           if [[ -n "${RUNNER_CMD}" ]]; then
             pkg_args+=(--runner "${RUNNER_CMD}")
           fi
-          bash scripts/package-release.sh "${pkg_args[@]}"
+          bash tools/guds-validator/scripts/package-release.sh "${pkg_args[@]}"
 
       - name: Upload target bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

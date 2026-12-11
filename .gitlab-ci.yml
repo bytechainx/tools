@@ -1,5 +1,5 @@
-# GitLab CI — xhyperium/guds-validator（阶段 A 独立自包含多作业矩阵流水线）
-# 复用内网已审批 rust-ci 固定摘要镜像，待阶段 B 经 Owner 审批完成 32->33 仓原子纳管后切入中央 rust-v2.1.yml。
+# GitLab CI — xhyperium/tools（tools/guds-validator 阶段 A 独立自包含多作业矩阵流水线）
+# 复用内网已审批 rust-ci 固定摘要镜像，待阶段 B 经 Owner 审批完成原子纳管后切入中央 rust-v2.1.yml。
 stages:
   - verify
 
@@ -18,11 +18,11 @@ rust-verify:
     - rustc --version
     - cargo --version
     - cargo fmt --all -- --check
-    - cargo clippy --locked --all-targets --all-features -- -D warnings
-    - cargo test --locked --all-features
-    - cargo test --locked --doc
-    - cargo package --locked --no-verify
-    - RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features --document-private-items
+    - cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+    - cargo test --workspace --locked --all-features
+    - cargo test --workspace --locked --doc
+    - cargo package -p guds-validator --locked --no-verify
+    - RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features --document-private-items
 
 rust-msrv:
   extends: .rust-ci-base
@@ -37,7 +37,7 @@ rust-msrv:
       fi
       rustc +1.74.0 --version
       cargo +1.74.0 --version
-      CARGO_NET_OFFLINE=true cargo +1.74.0 check --locked --all-targets --all-features
+      CARGO_NET_OFFLINE=true cargo +1.74.0 check --workspace --locked --all-targets --all-features
 
 rust-cross-aarch64:
   extends: .rust-ci-base
@@ -53,7 +53,7 @@ rust-cross-aarch64:
       fi
       rustc --version
       cargo --version
-      CARGO_NET_OFFLINE=true cargo check --locked --all-targets --all-features --target aarch64-unknown-linux-gnu
+      CARGO_NET_OFFLINE=true cargo check --workspace --locked --all-targets --all-features --target aarch64-unknown-linux-gnu
 
 # Phase-A 静态治理防线：采用严格零 #[allow( / #[expect( 与零 #[ignore 口径，覆盖全仓全部 .rs 文件。
 # 注：Phase-B 纳管中央 rust-v2.1.yml 时，需同步升级中央 scripts/git-governance/check-subrepo-governance.mjs 的 C8 规则
@@ -74,9 +74,9 @@ subrepo-hygiene-preflight:
       const MOD_DECL_RE = /^mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/;
       const EXCLUDED_DIRS = new Set([".git", "target"]);
       const C8_FILES = [
-        "tests/tdd_contracts.rs",
-        "tests/sdd_spec.rs",
-        "tests/aidd_boundary.rs",
+        "tools/guds-validator/tests/tdd_contracts.rs",
+        "tools/guds-validator/tests/sdd_spec.rs",
+        "tools/guds-validator/tests/aidd_boundary.rs",
       ];
       // 去注释/去字面量并归一化 r# 原始标识符后的跨行全文件扫描模式（Phase-A 严格零 #[allow( 口径）
       const FORBIDDEN_PATTERNS = [
@@ -516,7 +516,7 @@ subrepo-hygiene-preflight:
         if (lines.length > MAX_RS_LINES) {
           errors.push(`[MR-STRUCT-007] ${rel} 共 ${lines.length} 行，超过上限 ${MAX_RS_LINES} 行`);
         }
-        if (rel.startsWith("src/")) {
+        if (rel.startsWith("src/") || rel.includes("/src/")) {
           const prodLines = countRustProductionLines(lines, path.basename(rel));
           if (prodLines > maxProdLines) {
             maxProdLines = prodLines;
@@ -598,12 +598,12 @@ rust-release-bundle:
       set -euo pipefail
       rustc --version
       cargo --version
-      cargo build --locked --release
+      cargo build --locked --release -p guds-validator
       SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
       export SOURCE_DATE_EPOCH
       BIN_PATH="${CARGO_TARGET_DIR:-target}/release/guds-validator"
       rm -rf -- dist
-      bash scripts/package-release.sh \
+      bash tools/guds-validator/scripts/package-release.sh \
         --binary "${BIN_PATH}" \
         --target x86_64-unknown-linux-gnu \
         --out-dir dist
